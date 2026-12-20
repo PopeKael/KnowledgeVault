@@ -6,10 +6,25 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+function Resolve-KnowledgeVaultRoot {
+    $value = $env:ARIADNE_VAULT_ROOT
+    if (-not $value) {
+        $config = $env:ARIADNE_CONFIG_PATH
+        if (-not $config) { $config = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Ariadne/configuration.json' }
+        if (Test-Path -LiteralPath $config -PathType Leaf) {
+            $value = (Get-Content -LiteralPath $config -Raw | ConvertFrom-Json).storage.knowledge_vault
+        }
+    }
+    if (-not $value -or -not [IO.Path]::IsPathRooted($value) -or -not (Test-Path -LiteralPath $value -PathType Container)) {
+        throw 'Configure an existing absolute Knowledge Vault root before filing Markdown.'
+    }
+    return [IO.Path]::GetFullPath($value)
+}
+
 # Files are classified in this order. Markdown and email files therefore win
 # over filename or image/video classification.
 $destinations = @{
-    Markdown   = Join-Path $Root 'KnowledgeVault\Inbox'
+    Markdown   = Join-Path (Resolve-KnowledgeVaultRoot) 'Inbox'
     Email      = Join-Path $Root 'Docs'
     Screenshot = Join-Path $Root 'screenshots'
     Image      = Join-Path $Root 'Images'
