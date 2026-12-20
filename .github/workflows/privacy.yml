@@ -1,0 +1,15 @@
+name: Privacy and tests
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  checks:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python 00_System/privacy_check.py --staged
+      - run: python -m pip install -r requirements-mcp.txt
+      - run: python -m unittest discover -s 00_System -p 'test_*.py'

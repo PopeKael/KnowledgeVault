@@ -1,0 +1,39 @@
+# Default deny. Only framework source and reviewed examples belong in Git.
+/*
+!/.gitignore
+!/README.md
+!/LICENSE
+!/requirements-mcp.txt
+!/Ariadne Identity Kernel v1.0.0.md
+!/00_System/
+/00_System/*
+!/00_System/*.py
+!/00_System/*.ps1
+!/00_System/*.html
+!/00_System/default_domains.json
+!/00_System/evaluation/
+/00_System/evaluation/*
+!/00_System/evaluation/retrieval_cases.json
+!/docs/
+/docs/*
+!/docs/INSTALL.md
+!/docs/ARCHITECTURE.md
+!/docs/INTEGRATION.md
+!/docs/VALIDATION.md
+!/docs/TRANSITION.md
+!/.github/
+/.github/*
+!/.github/workflows/
+/.github/workflows/*
+!/.github/workflows/privacy.yml
+# Explicit runtime exclusions, including paths used by v2.
+/00_System/Data/vault-v2/
+/00_System/Data/full-vault-rebuild-v2/
+Reports/vault-v2/
+**/__pycache__/
+**/*.pyc
+**/.env*
+**/*.bak
+**/*.sqlite*
+**/*.db
+**/*.log

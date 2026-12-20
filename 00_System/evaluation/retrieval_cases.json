@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "description": "Synthetic regression cases for the example vault",
+  "cases": [
+    {"id": "garden", "query": "basil watering", "expected_document_ids": ["example:garden"]}
+  ]
+}

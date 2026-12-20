@@ -1,0 +1,10 @@
+{
+  "domains": [
+    {"name": "Arts"},
+    {"name": "Education"},
+    {"name": "History"},
+    {"name": "Science"},
+    {"name": "Society"},
+    {"name": "Technology"}
+  ]
+}

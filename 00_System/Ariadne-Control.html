@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Ariadne Control</title>
+  <style>
+    :root { color-scheme: dark; --bg:#10151b; --panel:#17212b; --line:#314152; --text:#e7edf4; --muted:#aab8c7; --accent:#6bc4e5; --safe:#a6dca4; --warn:#f2bf67; --danger:#ef8b8b; }
+    * { box-sizing:border-box; } body { max-width:1200px; margin:0 auto; padding:32px 24px 64px; background:var(--bg); color:var(--text); font:16px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif; }
+    h1,h2,h3 { line-height:1.2; } h1 { margin:0; } h2 { margin:42px 0 12px; border-bottom:1px solid var(--line); padding-bottom:8px; } .lede,.note { color:var(--muted); max-width:85ch; } .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(250px,1fr)); gap:14px; } .card { display:flex; flex-direction:column; min-height:205px; background:var(--panel); border:1px solid var(--line); border-radius:9px; padding:17px; } .card h3 { margin:0 0 7px; } .card p { margin:0 0 18px; color:var(--muted); } .card button,.card .button { margin-top:auto; } button,.button { cursor:pointer; appearance:none; border:1px solid #4b7891; border-radius:6px; padding:9px 12px; background:#17394a; color:var(--text); font:inherit; font-weight:650; text-decoration:none; text-align:center; } button:hover,.button:hover { background:#1d4c62; } button:focus-visible,.button:focus-visible { outline:3px solid var(--accent); outline-offset:2px; } .warning { border-color:#836a35; } .danger { border-color:#8b5050; } .warning button { border-color:#876d35; background:#443817; } .danger button { border-color:#885050; background:#482323; } #status { position:sticky; bottom:16px; margin-top:28px; padding:12px 16px; border:1px solid var(--line); border-radius:7px; background:#111a22; color:var(--muted); } #status.success { border-color:#426a43; color:var(--safe); } #status.error { border-color:#815151; color:var(--danger); } code { background:#0c1116; color:#d2e5ef; padding:2px 5px; border-radius:4px; } @media (max-width:700px) { body { padding:22px 13px; font-size:15px; } }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Ariadne Control</h1>
+    <p class="lede">Launch current v2 Knowledge Vault workflows here. Each action opens in its own PowerShell window, so you can see output and failures directly. This page works only while <code>Start-AriadneControl.ps1</code> is running; press <code>Ctrl+C</code> in that window to stop it.</p>
+    <p><a href="/query">Open Knowledge Query</a></p>
+  </header>
+
+  <main>
+    <section aria-labelledby="operations-heading">
+      <h2 id="operations-heading">Operations</h2>
+      <div class="grid">
+        <article class="card"><h3>Process Inbox</h3><p>Run v2 intake for genuinely new Inbox files, with complete source coverage, current chronology and safe catalogue/index publication.</p><button data-action="ingest">Run daily ingest</button></article>
+        <article class="card"><h3>Embedding Index Status</h3><p>Check whether the local semantic-search index is present and compatible.</p><button data-action="embedding_status">Check status</button></article>
+        <article class="card"><h3>Evaluate Retrieval</h3><p>Run the versioned MCP chunk-retrieval benchmark. It does not alter vault data.</p><button data-action="retrieval_evaluation">Run evaluation</button></article>
+        <article class="card"><h3>V2 Regression Tests</h3><p>Run current ingestion, chronology, catalogue, retrieval and publication regression tests using temporary fixtures.</p><button data-action="regression_tests">Run tests</button></article>
+        <article class="card"><h3>Preview Downloads Organisation</h3><p>Show what the Downloads organiser would file: Markdown to Inbox, emails to Docs, and media to their download folders. No files move.</p><button data-action="downloads_preview">Preview moves</button></article>
+        <article class="card"><h3>Query Knowledge Vault</h3><p>Open the read-only browser wrapper for the existing MCP retrieval engine and search the vault with citations.</p><a class="button" href="/query">Open query page</a></article>
+      </div>
+    </section>
+
+    <section aria-labelledby="maintenance-heading">
+      <h2 id="maintenance-heading">Maintenance</h2>
+      <p class="note">These workflows change derived state or generate diagnostic reports. Failure remediation remains deliberately command-driven after a fresh audit; it is not a one-click menu action.</p>
+      <div class="grid">
+        <article class="card warning"><h3>Rebuild Embedding Index</h3><p>Regenerate accepted-record embeddings; publish only a complete replacement. The index remains local.</p><button data-action="embedding_rebuild" data-confirm="Rebuild the local embedding index?">Rebuild index</button></article>
+        <article class="card warning"><h3>Calibrate Embedding Profile</h3><p>Explicitly calibrate an unknown full GPU profile through Ariadne Rust Host, then rebuild the local index. The 1 GiB reserve remains enforced.</p><button data-action="embedding_calibrate" data-confirm="Release idle models, calibrate the configured embedding model through Ariadne Rust Host, and rebuild the local index? This uses GPU memory and keeps the 1 GiB reserve.">Calibrate and rebuild</button></article>
+        <article class="card"><h3>Failure Audit</h3><p>Audit current v2 unresolved, retryable and manual-review outcomes without changing ingestion state.</p><button data-action="audit_failures">Run audit</button></article>
+        <article class="card warning"><h3>Full Vault Rebuild</h3><p>Run the maintained v2 rebuild with resumable checkpoints. Source Markdown is preserved.</p><button data-action="full_rebuild" data-confirm="Start the full v2 Knowledge Vault rebuild? This can run overnight.">Full rebuild</button></article>
+        <article class="card warning"><h3>Organise Downloads</h3><p>Move top-level Downloads files using the previewed rules. It skips filename collisions and does not overwrite files.</p><button data-action="downloads_apply" data-confirm="Move the previewed Downloads files now? Markdown goes to KnowledgeVault Inbox; media and email files go to their configured Downloads folders.">Organise Downloads</button></article>
+      </div>
+    </section>
+  </main>
+
+  <p id="status" role="status" aria-live="polite">Control menu ready.</p>
+  <script>
+    const token = '__ARIADNE_TOKEN__';
+    const status = document.getElementById('status');
+    document.querySelectorAll('button[data-action]').forEach((button) => {
+      button.addEventListener('click', async () => {
+        if (button.dataset.confirm && !window.confirm(button.dataset.confirm)) return;
+        button.disabled = true;
+        status.className = '';
+        status.textContent = 'Starting ' + button.closest('.card').querySelector('h3').textContent + '…';
+        try {
+          const response = await fetch('/run', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Ariadne-Token': token }, body: JSON.stringify({ action: button.dataset.action }) });
+          const result = await response.json();
+          if (!response.ok || !result.ok) throw new Error(result.message || 'The action could not be started.');
+          status.className = 'success';
+          status.textContent = result.message;
+        } catch (error) {
+          status.className = 'error';
+          status.textContent = error.message;
+        } finally {
+          button.disabled = false;
+        }
+      });
+    });
+  </script>
+</body>
+</html>
