@@ -25,12 +25,6 @@ from ariadne_embeddings import DEFAULT_MODEL, DEFAULT_OLLAMA_URL, chunk_hash, co
 from vault_chronology import date_bounds, matches_dates, normalized_chronology
 
 
-# MCP stdio transport is UTF-8 JSON; Windows PowerShell may otherwise select a
-# legacy console code page when stdout is redirected.
-sys.stdin.reconfigure(encoding="utf-8")
-sys.stdout.reconfigure(encoding="utf-8")
-
-
 ROOT = default_vault_root()
 LIBRARY_PATH = ROOT / "00_System" / "library.json"
 IDENTITY_KERNEL_PATH = identity_kernel_path(ROOT)
@@ -853,6 +847,16 @@ def planned_job_main(job_path: str) -> None:
                                        "completed": 0, "total": 0})
 
 
+def configure_stdio() -> None:
+    """Configure the UTF-8 MCP transport only when starting the stdio server."""
+    if sys.stdin is None or sys.stdout is None:
+        raise RuntimeError("MCP stdio requires stdin and stdout.")
+    for stream in (sys.stdin, sys.stdout):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            reconfigure(encoding="utf-8")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--planned-job")
@@ -860,6 +864,7 @@ def main() -> None:
     if args.planned_job:
         planned_job_main(args.planned_job)
         return
+    configure_stdio()
     for line in sys.stdin:
         try:
             request = json.loads(line)
