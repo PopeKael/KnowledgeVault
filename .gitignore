@@ -1,6 +1,7 @@
 # Default deny. Only framework source and reviewed examples belong in Git.
 /*
 !/.gitignore
+!/AGENTS.md
 !/README.md
 !/LICENSE
 !/requirements-mcp.txt
@@ -23,8 +24,10 @@
 !/docs/TRANSITION.md
 !/.github/
 /.github/*
+!/.github/FUNDING.yml
 !/.github/workflows/
 /.github/workflows/*
+!/.github/FUNDING.yml
 !/.github/workflows/privacy.yml
 # Explicit runtime exclusions, including paths used by v2.
 /00_System/Data/vault-v2/

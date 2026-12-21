@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import sys
 import tempfile
 import unittest
@@ -27,6 +28,13 @@ class DailyV2SelectionTests(unittest.TestCase):
         library = [{"document_id": r["stable_source_id"], "stable_source_id": r["stable_source_id"],
                     "content_sha256": r["canonical_content_sha256"], "processed_path": r["relative_path"],
                     "workflow_status": "accepted", "retrieval_status": "active"} for r in accepted]
+        for row in library:
+            source = root / row["processed_path"]
+            if source.is_file():
+                destination = root / "Processed" / source.name
+                destination.parent.mkdir(exist_ok=True)
+                shutil.copy2(source, destination)
+                row["processed_path"] = destination.relative_to(root).as_posix()
         (base / "catalogue.json").write_text(json.dumps({"records": records, "library": library}), encoding="utf-8")
         (root / "00_System/library.json").write_text(json.dumps(library), encoding="utf-8")
         (base / "failures.json").write_text(json.dumps(failures), encoding="utf-8")
@@ -59,7 +67,10 @@ class DailyV2SelectionTests(unittest.TestCase):
                 self.assertEqual(daily.main(), 0)
                 for action in (preflight, enrich, integrate, embed):
                     action.assert_not_called()
-            self.assertEqual(before, self.snapshot(root))
+            after = self.snapshot(root)
+            self.assertTrue(all(after.get(path) == data for path, data in before.items()
+                                if not path.startswith("Inbox/") or path in {"Inbox/50.md", "Inbox/51.md"}))
+            self.assertEqual(len(list((root / "Archive/Duplicates").glob("*.md"))), 50)
 
     def test_new_revision_same_identity_and_new_source_remain_selected(self) -> None:
         with tempfile.TemporaryDirectory() as temp:

@@ -44,7 +44,7 @@ class V2OperationsTests(unittest.TestCase):
         return records
 
     def state(self, root, record, status, stamp="2026-10-01T00:00:00Z", folder="daily-current"):
-        write_json(root / DATA_REL / folder / "state.json", {"version": 2, "updated_at": stamp,
+        write_json(root / DATA_REL / folder / "state.json", {"version": 2, "updated_at": stamp, "integration_complete": True,
                    "completed": {record["stable_source_id"]: {"record": record,
                                   "outcome": {"status": status, "reason": "daily fixture"}}}})
 

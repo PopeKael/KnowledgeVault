@@ -207,6 +207,8 @@ def build_index(root: Path, chunks: list[dict[str, Any]], rebuild: bool = False,
     next_index = empty_index(model)
     next_index["created_at"] = base.get("created_at", time.time())
     existing_by_key = old_entries
+    reusable = {(entry.get("content_hash"), entry.get("heading")): entry
+                for entry in old_entries.values() if isinstance(entry.get("embedding"), list)}
     custom_embed = embed
     stats = {"indexed": 0, "skipped": 0, "failed": 0, "removed": 0, "documents": len({c['path'] for c in chunks})}
     wanted: set[str] = set()
@@ -220,6 +222,11 @@ def build_index(root: Path, chunks: list[dict[str, Any]], rebuild: bool = False,
             # Catalogue metadata can change without changing the text. Keep
             # the vector but refresh the persisted citation/provenance fields.
             next_index["entries"][key] = {**existing, **chunk}
+            stats["skipped"] += 1
+            continue
+        same_text = reusable.get((chunk.get("content_hash"), chunk.get("heading")))
+        if same_text and same_text.get("embedding_heading", same_text.get("heading")) == chunk.get("embedding_heading", chunk["heading"]):
+            next_index["entries"][key] = {**same_text, **chunk, "key": key}
             stats["skipped"] += 1
             continue
         pending.append((key, chunk))

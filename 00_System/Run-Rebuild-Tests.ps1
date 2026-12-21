@@ -15,6 +15,7 @@ try {
         (Join-Path $PSScriptRoot 'test_full_vault_rebuild.py') `
         (Join-Path $PSScriptRoot 'test_chronology_retrieval.py') `
         (Join-Path $PSScriptRoot 'test_daily_v2_selection.py') `
+        (Join-Path $PSScriptRoot 'test_source_lifecycle.py') `
         (Join-Path $PSScriptRoot 'test_daily_source_coverage.py') `
         (Join-Path $PSScriptRoot 'test_daily_pause.py') `
         (Join-Path $PSScriptRoot 'test_ingest_boundaries.py') `

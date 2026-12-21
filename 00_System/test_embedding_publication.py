@@ -43,7 +43,7 @@ class EmbeddingPublicationTests(unittest.TestCase):
             root = Path(temp)
             old = self.chunk("old", "Previously accepted evidence", path="Inbox/old.md")
             before = self.seed(root, [old])
-            replacement = {**old, "path": "Processed/old.md"}
+            replacement = self.chunk("old", "Changed evidence", path="Processed/old.md")
             with self.assertRaisesRegex(RuntimeError, "not published.*previous index unchanged"):
                 embeddings.build_index(root, [replacement], embed=self.failure)
             self.assertEqual(embeddings.index_path(root).read_bytes(), before)

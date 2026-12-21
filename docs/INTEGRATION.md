@@ -11,3 +11,10 @@ For Streamable HTTP install `requirements-mcp.txt`, set `ARIADNE_MCP_BEARER_TOKE
 Configure Ariadne to resolve workflow scripts and MCP code from the framework's `00_System` and catalogue, indexes and operational state from the private vault's `00_System`. Pass `ARIADNE_VAULT_ROOT` to workers and put the framework system directory first on the Python import path. Clear cached MCP modules when switching roots.
 
 For host-managed model admission set `ARIADNE_CONTROL_PLANE` to the Ariadne control-plane directory. Do not enable standalone CPU mode with host admission. Validate the integration in a separate Ariadne installation and restart it after changing the framework checkout. KnowledgeVault does not modify Ariadne's configuration.
+
+The framework root is configured independently in Ariadne's
+`knowledge_vault_mcp.framework_root` setting. The vault root is
+`storage.knowledge_vault`. An explicit `ARIADNE_VAULT_FRAMEWORK_ROOT` override
+takes precedence. Restart Ariadne after changing the framework checkout or
+configuration so managed workers and MCP load the same code. The private
+archive is never a code publication destination.

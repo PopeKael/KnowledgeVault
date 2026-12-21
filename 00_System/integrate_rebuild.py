@@ -234,9 +234,50 @@ def build_library(root: Path, records: list[dict[str, Any]], outcomes: dict[str,
                                     "pipeline": "process-inbox-v2"},
             "processed_path": path,
         }
+        for field in ("conversation_identity", "revision_parent_sha256", "branch_of", "branch_parent_sha256"):
+            if record.get(field):
+                result_by_id[sid][field] = record[field]
+            elif existing:
+                previous = next((r for r in existing if r.get("document_id") == sid), {})
+                if previous.get(field) and field != "revision_parent_sha256":
+                    result_by_id[sid][field] = previous[field]
     result = list(result_by_id.values())
     result.sort(key=lambda x: x["document_id"])
     return result
+
+
+def update_active_relationships(root: Path, active: list[dict[str, Any]], existing: list[dict[str, Any]],
+                                records: list[dict[str, Any]], outcomes: dict[str, dict[str, Any]],
+                                output_root: Path | None = None) -> None:
+    """Project the existing graph onto active revisions and add validated new evidence."""
+    from full_vault_rebuild import relationships
+    from vault_rebuild import source_record
+
+    path = root / DATA_REL / "semantic-relationships.json"
+    baseline = root / "00_System/Data/full-vault-rebuild-v2/semantic-relationships.json"
+    edges = load_json(path) if path.is_file() else load_json(baseline) if baseline.is_file() else []
+    live = {r["processed_path"] for r in active if r.get("processed_path")}
+    old = {r["document_id"]: r["processed_path"] for r in existing if r.get("processed_path")}
+    new = {r["document_id"]: r["processed_path"] for r in active if r.get("processed_path")}
+    replacements = {p: new[sid] for sid, p in old.items() if sid in new and p != new[sid]}
+    output = {}
+    for edge in edges:
+        if edge.get("source") not in live:
+            continue
+        edge = dict(edge)
+        edge["target"] = replacements.get(edge.get("target"), edge.get("target"))
+        output[(edge["source"], str(edge.get("target")).casefold(), edge["relation_type"])] = edge
+    for record in records:
+        sid = record["stable_source_id"]
+        if outcomes[sid]["status"] != "accepted" or sid not in new:
+            continue
+        relative = new[sid]
+        # Replace evidence for this source, including when a prior publication resumed.
+        output = {k: v for k, v in output.items() if k[0] != relative}
+        source = source_record(root, "Processed", root / relative)
+        for edge in relationships(root, [source], {relative: outcomes[sid]}):
+            output[(edge["source"], str(edge.get("target")).casefold(), edge["relation_type"])] = edge
+    write_json((output_root / path.relative_to(root)) if output_root else path, list(output.values()))
 
 
 def build_review_queue(root: Path, catalogue: list[dict[str, Any]], outcomes: dict[str, dict[str, Any]]) -> tuple[list[dict[str, Any]], str]:
@@ -332,9 +373,11 @@ def main() -> int:
     parser.add_argument("--run-dir", type=Path)
     parser.add_argument("--reconcile-movement-report", action="store_true")
     parser.add_argument("--merge-existing", action="store_true", help="Merge accepted daily results into the active catalogue.")
+    parser.add_argument("--stage-publication", action="store_true", help="Stage derived outputs until embeddings succeed.")
     args = parser.parse_args()
     root = args.vault.resolve()
     run_dir = (args.run_dir or root / DATA_REL / "daily-current").resolve()
+    output_root = run_dir / "publication" if args.stage_publication else root
     state = load_json(run_dir / "state.json")
     manifest = load_json(run_dir / "source-manifest.json")
     catalogue_run = load_json(run_dir / "catalogue.json")
@@ -381,6 +424,25 @@ def main() -> int:
     movement_by_id = {x["stable_source_id"]: x for x in movement_rows}
     existing = load_json(root / "00_System/library.json") if args.merge_existing and (root / "00_System/library.json").exists() else None
     active = build_library(root, manifest["records"], outcomes, movement_by_id, existing)
+    if args.merge_existing:
+        lineage_path = root / DATA_REL / "revision-lineage.json"
+        lineage = load_json(lineage_path) if lineage_path.is_file() else {"groups": []}
+        groups = {g["identity"]: g for g in lineage["groups"]}
+        prior = {r["document_id"]: r for r in (existing or [])}
+        for row in active:
+            sid = row["document_id"]
+            old = prior.get(sid)
+            if not old or old.get("content_sha256") == row.get("content_sha256"):
+                continue
+            group = groups.setdefault(sid, {"identity": sid, "superseded": []})
+            history = {r["sha256"]: r for r in group["superseded"]}
+            history[old["content_sha256"]] = {"sha256": old["content_sha256"],
+                "path": old["processed_path"], "superseded_by": row["processed_path"]}
+            group.update(active_path=row["processed_path"], active_sha256=row["content_sha256"],
+                         superseded=list(history.values()))
+        write_json(output_root / lineage_path.relative_to(root), {"policy": "validated publication", "groups": list(groups.values())})
+        update_active_relationships(root, active, existing or [], manifest["records"], outcomes,
+                                    output_root if args.stage_publication else None)
     review_queue, review_md = build_review_queue(root, active, outcomes)
     if args.merge_existing and (root / REVIEW_REL).exists():
         prior_queue = load_json(root / REVIEW_REL)
@@ -388,14 +450,14 @@ def main() -> int:
         combined.update({(item.get("stable_source_id"), item.get("candidate_type"), str(item.get("candidate"))): item for item in review_queue})
         review_queue = sorted(combined.values(), key=lambda x: (x.get("stable_source_id", ""), x.get("candidate_type", ""), str(x.get("candidate", ""))))
         review_md = "# V2 human-review queue\n\nGenerated from held model candidates. No canonical People, Entities, or Wiki pages were created.\n\n" + "\n".join(f"- `{item['candidate_type']}` `{item['candidate']}` — `{item['stable_source_id']}` ([source](/" + item["source_path"] + "))" for item in review_queue) + "\n"
-    write_json(root / "00_System/library.json", active)
-    write_json(root / DATA_REL / "active-catalogue.json", active)
-    write_json(root / REVIEW_REL, review_queue)
-    atomic_write((root / REVIEW_REL).with_suffix(".md"), review_md.encode("utf-8"))
+    write_json(output_root / "00_System/library.json", active)
+    write_json(output_root / DATA_REL / "active-catalogue.json", active)
+    write_json(output_root / REVIEW_REL, review_queue)
+    atomic_write((output_root / REVIEW_REL).with_suffix(".md"), review_md.encode("utf-8"))
     md, html_doc, map_doc = build_wiki(root, active, len(review_queue))
-    atomic_write(root / "Wiki/index.md", md.encode("utf-8"))
-    atomic_write(root / "Wiki/index.html", html_doc.encode("utf-8"))
-    atomic_write(root / "Wiki/KnowledgeMap.md", map_doc.encode("utf-8"))
+    atomic_write(output_root / "Wiki/index.md", md.encode("utf-8"))
+    atomic_write(output_root / "Wiki/index.html", html_doc.encode("utf-8"))
+    atomic_write(output_root / "Wiki/KnowledgeMap.md", map_doc.encode("utf-8"))
     report = {
         "integration_version": 2, "completed_at": datetime.now(timezone.utc).isoformat(),
         "run_dir": run_dir.relative_to(root).as_posix(), "rollback_dir": rollback.relative_to(root).as_posix(),
@@ -407,8 +469,31 @@ def main() -> int:
         "wiki_outputs": ["Wiki/index.md", "Wiki/index.html", "Wiki/KnowledgeMap.md"],
     }
     write_json(root / REPORT_REL / "integration.json", report)
+    if args.stage_publication:
+        files = sorted(p for p in output_root.rglob("*") if p.is_file())
+        write_json(run_dir / "publication-manifest.json", {
+            "files": [{"path": p.relative_to(output_root).as_posix(), "sha256": sha256(p)} for p in files]})
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0
+
+
+def publish_staged(root: Path, run_dir: Path) -> None:
+    """Publish verified staged outputs after the incremental index succeeds.
+
+    The library is replaced last. Replaying after interruption is safe.
+    """
+    manifest = load_json(run_dir / "publication-manifest.json")
+    stage = run_dir / "publication"
+    rows = manifest["files"]
+    for row in rows:
+        source = (stage / row["path"]).resolve()
+        source.relative_to(stage.resolve())
+        if not source.is_file() or sha256(source) != row["sha256"]:
+            raise RuntimeError(f"Staged publication integrity failure: {row['path']}")
+    for row in sorted(rows, key=lambda r: r["path"] == "00_System/library.json"):
+        target = (root / row["path"]).resolve()
+        target.relative_to(root.resolve())
+        atomic_write(target, (stage / row["path"]).read_bytes())
 
 
 if __name__ == "__main__":

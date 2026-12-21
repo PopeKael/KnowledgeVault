@@ -27,6 +27,7 @@ from run_rebuild_pilot import load_domains, reviewable_candidates, verify_model_
 from ingest_control import IngestControl, IngestStopped, request_control, switch_vault_model_stage
 from full_vault_rebuild import source_spans
 from vault_rebuild import SOURCE_FOLDERS, build_manifest, content_hash, manifest_bytes, validate_records, write_manifest
+from vault_source_lifecycle import plan_sources, reconcile_archives
 
 ACTIVE_CONTROL = None
 
@@ -293,17 +294,26 @@ def filter_v2_accounted_sources(root: Path, records: list[dict[str, Any]]) -> tu
                     "manual_review", "partial_requires_review",
                 }):
                     remember(row, "manual_review", "canonical_content_sha256", "relative_path")
-        # library.json is the live accepted catalogue, including accepted retries.
-        library_path = root / "00_System/library.json"
-        library = read(library_path) if library_path.exists() else catalogue["library"]
-        for row in library:
-            if row.get("workflow_status") == "accepted" and row.get("retrieval_status") == "active":
-                remember(row, "accepted", "content_sha256", "processed_path")
+                elif row and failure.get("retryable"):
+                    represented.pop(str(row.get("canonical_content_sha256")), None)
+    # The live library remains authoritative even without a full-rebuild baseline.
+    library_path = root / "00_System/library.json"
+    library = read(library_path) if library_path.exists() else catalogue.get("library", []) if catalogue_path.exists() else []
+    for row in library:
+        if row.get("workflow_status") == "accepted" and row.get("retrieval_status") == "active":
+            remember(row, "accepted", "content_sha256", "processed_path")
 
     for _, state in daily_states(root):
+        if not state.get("integration_complete"):
+            continue
         for item in state["completed"].values():
             status = item["outcome"]["status"]
-            remember(item["record"], "manual_review" if status in {"manual_review", "partial_requires_review"}
+            if status == "retryable_processing_failure":
+                continue
+            if status == "accepted":
+                # The live library is authoritative for published acceptance.
+                continue
+            remember(item["record"], "manual_review" if status in {"manual_review", "partial_requires_review", "rejected_content"}
                      else "accepted" if status == "accepted" else "accounted_for",
                      "canonical_content_sha256", "relative_path")
 
@@ -328,16 +338,43 @@ def inbox_manifest(root: Path) -> dict:
             continue
         from vault_rebuild import source_record
         records.append(source_record(root, "Inbox", path))
+    snapshot = [{k: r.get(k) for k in ("relative_path", "canonical_content_sha256")} for r in records]
     records, v2_selection = filter_v2_accounted_sources(root, records)
-    records, deduplication = resolve_inbox_duplicates(records)
+    library = json.loads((root / "00_System/library.json").read_text(encoding="utf-8-sig")) if (root / "00_System/library.json").is_file() else []
+    plan = plan_sources(root, records, library)
+    records = plan["records"]
+    deduplication = {"policy": "content_and_explicit_conversation_identity",
+                     "resolved_conflict_count": len(plan["decisions"]),
+                     "superseded_file_count": len(plan["decisions"]), "decisions": plan["decisions"]}
     v2_selection["selected_count"] = len(records)
     return {"schema_version": 1, "source_folders": ["Inbox"], "records": records,
             "deduplication": deduplication, "validation": validate_records(records),
-            "v2_selection": v2_selection}
+            "v2_selection": v2_selection, "inbox_snapshot": snapshot}
 
 
 def manifest_hash(manifest: dict) -> str:
     return hashlib.sha256(manifest_bytes(manifest)).hexdigest()
+
+
+def write_reconciliation_report(root: Path, manifest: dict, actions: list[dict],
+                                outcomes: list[dict] | None = None, arrivals: list[str] | None = None) -> None:
+    from integrate_rebuild import atomic_write
+    report = {"snapshot": manifest.get("inbox_snapshot", []), "selected": [
+        r["relative_path"] for r in manifest["records"]], "archived": actions,
+        "skipped": manifest["v2_selection"]["skipped"], "outcomes": outcomes or [], "new_arrivals": arrivals or []}
+    base = root / REPORT_REL
+    atomic_json(base / "source-reconciliation.json", report)
+    lines = ["# Inbox source reconciliation", "", "## Selected for processing"]
+    lines.extend(f"- {p}" for p in report["selected"])
+    lines.extend(["", "## Archived copies and revisions"])
+    lines.extend(f"- {r['action']}: {r['path']} → {r['archived_path']}" for r in actions)
+    lines.extend(["", "## Previously accounted for or requiring review"])
+    lines.extend(f"- {r['reason']}: {r['relative_path']}" for r in report["skipped"])
+    lines.extend(["", "## Processing results"])
+    lines.extend(f"- {r['status']}: {r.get('relative_path', '')} {r.get('reason') or ''}" for r in report["outcomes"])
+    lines.extend(["", "## New arrivals"])
+    lines.extend(f"- {name}" for name in report["new_arrivals"])
+    atomic_write(base / "source-reconciliation.md", ("\n".join(lines) + "\n").encode("utf-8"))
 
 
 def choose_output(root: Path, digest: str) -> Path:
@@ -377,6 +414,8 @@ def _main() -> int:
     parser = argparse.ArgumentParser(description="Daily v2 Inbox ingestion and active retrieval update.")
     parser.add_argument("--vault", type=Path, default=default_vault_root())
     parser.add_argument("--dry-run", action="store_true", help="Report eligible Inbox selection without processing or writing state.")
+    parser.add_argument("--reconcile-accepted", action="store_true",
+                        help="Archive verified accepted copies only; no model, publication or embedding calls.")
     parser.add_argument("--pause", action="store_true", help="Request a checkpointed stop before the next document or integration.")
     parser.add_argument("--resume", type=Path, help="Resume a saved daily run directory; accepted documents are skipped.")
     parser.add_argument("--control-file", type=Path, help="Foreground Pause/Resume/Stop command file.")
@@ -398,6 +437,12 @@ def _main() -> int:
                           **manifest["v2_selection"]}, ensure_ascii=True, indent=2))
         return 0
     with ingestion_lock(root):
+        if not args.resume and not args.reconcile_accepted:
+            unfinished = [(path, state) for path, state in daily_states(root)
+                          if state.get("run_status") == "processing"
+                          and (path.parent / "source-manifest.json").is_file()]
+            if unfinished:
+                args.resume = unfinished[-1][0].parent
         if args.resume:
             output = args.resume.resolve()
             output.relative_to(root / DATA_REL)
@@ -405,6 +450,13 @@ def _main() -> int:
             saved_state = json.loads((output / "state.json").read_text(encoding="utf-8-sig"))
             for record in manifest["records"]:
                 source = root / saved_state.get("integrated_paths", {}).get(record["stable_source_id"], record["relative_path"])
+                if not source.is_file():
+                    moves_path = root / REPORT_REL / "daily-movement.json"
+                    moves = json.loads(moves_path.read_text(encoding="utf-8-sig")) if moves_path.is_file() else []
+                    move = next((m for m in moves if m.get("stable_source_id") == record["stable_source_id"]
+                                 and m.get("content_sha256") == record["canonical_content_sha256"]), None)
+                    if move:
+                        source = root / move["new_path"]
                 if content_hash(source.read_text(encoding="utf-8-sig")) != record["canonical_content_sha256"]:
                     raise RuntimeError(f"Resume source changed: {record['relative_path']}")
             # A published result is terminal even if the host stopped before
@@ -427,6 +479,14 @@ def _main() -> int:
             pause_path.unlink(missing_ok=True)
         else:
             manifest = inbox_manifest(root)
+        if args.reconcile_accepted:
+            accepted_only = dict(manifest, deduplication={"decisions": []},
+                                 v2_selection={"skipped": [r for r in manifest["v2_selection"]["skipped"]
+                                                           if r["reason"] == "accepted"]})
+            actions = reconcile_archives(root, accepted_only)
+            write_reconciliation_report(root, accepted_only, actions)
+            print(f"Reconciled {len(actions)} verified accepted copies. No extraction or embedding performed.")
+            return 0
         deduplication = manifest["deduplication"]
         if deduplication["resolved_conflict_count"]:
             print(f"Inbox duplicate policy: newest snapshot wins; resolved {deduplication['resolved_conflict_count']} conflict(s), "
@@ -437,6 +497,9 @@ def _main() -> int:
                 print(f"Unreadable Inbox source: {record['relative_path']} — {record['read_error']}", flush=True)
             raise RuntimeError(f"Inbox manifest validation failed for {len(unreadable)} unreadable source(s); no ingestion started.")
         if not manifest["records"]:
+            actions = reconcile_archives(root, manifest)
+            if actions or manifest.get("v2_selection", {}).get("skipped"):
+                write_reconciliation_report(root, manifest, actions)
             print("No eligible new Inbox files. Nothing to ingest.")
             return 0
         verify_model_available()
@@ -458,7 +521,14 @@ def _main() -> int:
             state = {"version": 2, "scope": "daily-inbox-v2", "manifest_sha256": manifest_hash(manifest),
                      "source_ids": [r["stable_source_id"] for r in manifest["records"]], "created_at": now(),
                      "retry_failed_records": True, "completed": {}}
-        deduplication_report = archive_superseded_records(root, deduplication)
+        deduplication_report = reconcile_archives(root, manifest)
+        prior_dedup = output / "deduplication-report.json"
+        if prior_dedup.is_file():
+            previous_actions = json.loads(prior_dedup.read_text(encoding="utf-8-sig")).get("actions", [])
+            deduplication_report = previous_actions + [a for a in deduplication_report
+                if a["path"] not in {p["path"] for p in previous_actions}]
+        if "v2_selection" in manifest:
+            write_reconciliation_report(root, manifest, deduplication_report)
         atomic_json(output / "deduplication-report.json", {
             **deduplication,
             "actions": deduplication_report,
@@ -526,7 +596,7 @@ def _main() -> int:
             switch_vault_model_stage("release")
         integration_started = time.monotonic()
         control.publish("running", "Integrating checkpointed results; controls resume at the next safe boundary.", stage="integration")
-        command = [sys.executable, str(SYSTEM_ROOT / "integrate_rebuild.py"), "--vault", str(root), "--run-dir", str(output), "--merge-existing"]
+        command = [sys.executable, str(SYSTEM_ROOT / "integrate_rebuild.py"), "--vault", str(root), "--run-dir", str(output), "--merge-existing", "--stage-publication"]
         if not state.get("integration_complete"):
             subprocess.run(command, cwd=root, check=True)
             movement = root / REPORT_REL / "daily-movement.json"
@@ -541,20 +611,29 @@ def _main() -> int:
             record["relative_path"].replace("\\", "/").casefold()
             for record in manifest["records"]
         }
+        selected_hashes = {r["relative_path"].casefold(): r.get("canonical_content_sha256") for r in manifest["records"]}
         remaining_sources = sorted(
             relative_path for relative_path in source_paths
-            if (root / relative_path).is_file()
+            if (root / relative_path).is_file() and
+            (selected_hashes[relative_path] is None or
+             content_hash((root / relative_path).read_text(encoding="utf-8-sig")) == selected_hashes[relative_path])
         )
         if remaining_sources:
             raise RuntimeError(
                 "Ingestion integrated its results but left Markdown source(s) in Inbox: "
                 + ", ".join(remaining_sources)
             )
+        snapshot_hashes = {r["relative_path"].casefold(): r["canonical_content_sha256"]
+                           for r in manifest.get("inbox_snapshot", [])}
         late_arrivals = sorted(
             path.name for path in (root / "Inbox").glob("*.md")
-            if path.name.casefold() != "readme.md"
-            and path.relative_to(root).as_posix().casefold() not in source_paths
+            if path.name.casefold() != "readme.md" and
+            snapshot_hashes.get(path.relative_to(root).as_posix().casefold()) !=
+            content_hash(path.read_text(encoding="utf-8-sig"))
         )
+        if "v2_selection" in manifest:
+            write_reconciliation_report(root, manifest, deduplication_report,
+                [item["outcome"] for item in state["completed"].values()], late_arrivals)
         if late_arrivals:
             print("Inbox routing verified; new Markdown arrived after the source snapshot and remains queued: "
                   + ", ".join(late_arrivals), flush=True)
@@ -562,7 +641,11 @@ def _main() -> int:
             print("Inbox routing verified: all Markdown sources from this run are out of Inbox.", flush=True)
         control.publish("running", "Embedding every accepted source chunk…", stage="embeddings")
         enumeration_started = time.monotonic()
-        chunks = list(chunk_records(strict=True))
+        staged_library = output / "publication/00_System/library.json"
+        if staged_library.is_file():
+            chunks = list(chunk_records(json.loads(staged_library.read_text(encoding="utf-8")), strict=True))
+        else:
+            chunks = list(chunk_records(strict=True))
         enumeration_done = time.monotonic()
         if os.environ.get("ARIADNE_VAULT_HOST_STAGED_EMBED") == "1":
             switch_vault_model_stage("embedding")
@@ -571,6 +654,11 @@ def _main() -> int:
                                    allow_calibration=True, boundary=control.boundary)
         embedding_done = time.monotonic()
         atomic_json(output / "embedding-update.json", index_report)
+        if (output / "publication-manifest.json").is_file():
+            from integrate_rebuild import publish_staged
+            publish_staged(root, output)
+            state["publication_complete"] = True
+            materialise(output, state)
         print(json.dumps(index_report, ensure_ascii=False, indent=2))
         completion = {"report_version": 2, "completed_at": now(),
                       "run_dir": output.relative_to(root).as_posix(),

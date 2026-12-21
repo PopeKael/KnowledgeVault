@@ -11,6 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from vault_rebuild import build_manifest, canonical_content, content_hash, manifest_bytes
 from integrate_rebuild import current_source_relative
 from daily_rebuild_ingest import archive_superseded_records, choose_output, inbox_manifest, resolve_inbox_duplicates
+from vault_source_lifecycle import reconcile_archives
 
 
 class RebuildFoundationTests(unittest.TestCase):
@@ -48,7 +49,7 @@ class RebuildFoundationTests(unittest.TestCase):
             older = self.write_source(root, "Inbox", "conversation-old.md",
                                       "---\ntitle: Conversation\nsource: https://chatgpt.com/c/example\n---\nOld\n")
             newer = self.write_source(root, "Inbox", "conversation-new.md",
-                                      "---\ntitle: Conversation\nsource: https://chatgpt.com/c/example\n---\nNew\n")
+                                      "---\ntitle: Conversation\nsource: https://chatgpt.com/c/example\n---\nOld\nNew\n")
             os.utime(older, (100, 100))
             os.utime(newer, (200, 200))
 
@@ -57,7 +58,7 @@ class RebuildFoundationTests(unittest.TestCase):
             self.assertEqual([record["relative_path"] for record in manifest["records"]], ["Inbox/conversation-new.md"])
             self.assertEqual(manifest["validation"]["duplicate_stable_ids"], [])
             self.assertEqual(manifest["deduplication"]["superseded_file_count"], 1)
-            self.assertEqual(manifest["deduplication"]["decisions"][0]["selected"]["relative_path"],
+            self.assertEqual(manifest["deduplication"]["decisions"][0]["represented_path"],
                              "Inbox/conversation-new.md")
 
     def test_daily_inbox_archives_superseded_snapshot_reversibly(self) -> None:
@@ -66,18 +67,18 @@ class RebuildFoundationTests(unittest.TestCase):
             older = self.write_source(root, "Inbox", "conversation-old.md",
                                       "---\ntitle: Conversation\nsource: https://chatgpt.com/c/example\n---\nOld\n")
             newer = self.write_source(root, "Inbox", "conversation-new.md",
-                                      "---\ntitle: Conversation\nsource: https://chatgpt.com/c/example\n---\nNew\n")
+                                      "---\ntitle: Conversation\nsource: https://chatgpt.com/c/example\n---\nOld\nNew\n")
             os.utime(older, (100, 100))
             os.utime(newer, (200, 200))
             manifest = inbox_manifest(root)
 
-            report = archive_superseded_records(root, manifest["deduplication"])
+            report = reconcile_archives(root, manifest)
 
-            archived = root / "Archive/Duplicates/conversation-old.md"
+            archived = root / report[0]["archived_path"]
             self.assertFalse(older.exists())
             self.assertTrue(newer.exists())
             self.assertTrue(archived.exists())
-            self.assertEqual(report[0]["action"], "moved")
+            self.assertEqual(report[0]["status"], "archived")
             self.assertEqual(archived.read_text(encoding="utf-8"),
                              "---\ntitle: Conversation\nsource: https://chatgpt.com/c/example\n---\nOld\n")
 

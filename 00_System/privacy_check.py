@@ -5,7 +5,7 @@ import re
 import subprocess
 from pathlib import PurePosixPath
 
-ROOT_FILES = {".gitignore", "README.md", "LICENSE", "requirements-mcp.txt",
+ROOT_FILES = {"AGENTS.md", ".github/FUNDING.yml", ".gitignore", "README.md", "LICENSE", "requirements-mcp.txt",
               "00_System/default_domains.json",
               "Ariadne Identity Kernel v1.0.0.md", "00_System/evaluation/retrieval_cases.json",
               "docs/INSTALL.md", "docs/ARCHITECTURE.md", "docs/INTEGRATION.md", "docs/VALIDATION.md",

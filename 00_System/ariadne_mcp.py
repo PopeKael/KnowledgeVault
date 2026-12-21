@@ -395,7 +395,8 @@ def search_chunks(arguments: dict[str, Any]) -> dict[str, Any]:
         try:
             query_vector = ollama_embed(query, str(index.get("model") or DEFAULT_MODEL))
             scored = [(cosine(query_vector, entry.get("embedding", [])), entry) for entry in index["entries"].values()
-                      if entry.get("document_id") in records_by_id]
+                      if entry.get("document_id") in records_by_id and
+                      entry.get("document_content_hash") == records_by_id[entry["document_id"]].get("content_sha256")]
             scored.sort(key=lambda item: -item[0])
             for semantic, entry in scored[: max(limit * 12, 48)]:
                 if semantic > 0:
@@ -434,12 +435,15 @@ def search_chunks(arguments: dict[str, Any]) -> dict[str, Any]:
     candidates.sort(key=lambda item: (-item[0], str(item[4].get("document_id") or ""), item[5]))
     results = []
     seen = set()
+    seen_content = set()
     for combined, lexical, semantic, graph, record, index, heading, chunk, chunk_data, path in candidates:
         # Avoid returning overlapping windows from the same part of a document.
         key = (record.get("document_id"), index)
-        if key in seen:
+        passage_hash = (record.get("conversation_identity") or record.get("document_id"), chunk_hash("", chunk))
+        if key in seen or passage_hash in seen_content:
             continue
         seen.add(key)
+        seen_content.add(passage_hash)
         chunk_id = f"{record.get('document_id')}#chunk-{index}"
         indexed_entry = indexed_by_chunk.get(chunk_id)
         if indexed_entry and indexed_entry.get("content_hash") != chunk_hash(heading, chunk):
