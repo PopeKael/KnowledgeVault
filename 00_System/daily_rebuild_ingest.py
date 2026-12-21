@@ -352,6 +352,30 @@ def inbox_manifest(root: Path) -> dict:
             "v2_selection": v2_selection, "inbox_snapshot": snapshot}
 
 
+def matching_unfinished_run(root: Path) -> Path | None:
+    """Resume only an unpublished checkpoint for the current Inbox sources."""
+    current = {r["stable_source_id"] for r in inbox_manifest(root)["records"]}
+    if not current:
+        return None
+    candidates = []
+    for path, state in daily_states(root):
+        run = path.parent
+        manifest_path = run / "source-manifest.json"
+        if (state.get("run_status") != "processing" or not manifest_path.is_file()
+                or (run / "completion-report.json").is_file()
+                or state.get("integration_complete")):
+            continue
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+            ids = {r["stable_source_id"] for r in manifest["records"]}
+            completed = set(state.get("completed", {}))
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        if ids and (current == ids or current == ids - completed):
+            candidates.append((len(completed), str(state.get("updated_at", "")), run))
+    return max(candidates, default=(0, "", None), key=lambda item: item[:2])[2]
+
+
 def manifest_hash(manifest: dict) -> str:
     return hashlib.sha256(manifest_bytes(manifest)).hexdigest()
 
@@ -438,11 +462,7 @@ def _main() -> int:
         return 0
     with ingestion_lock(root):
         if not args.resume and not args.reconcile_accepted:
-            unfinished = [(path, state) for path, state in daily_states(root)
-                          if state.get("run_status") == "processing"
-                          and (path.parent / "source-manifest.json").is_file()]
-            if unfinished:
-                args.resume = unfinished[-1][0].parent
+            args.resume = matching_unfinished_run(root)
         if args.resume:
             output = args.resume.resolve()
             output.relative_to(root / DATA_REL)
