@@ -117,6 +117,11 @@ def schema(domains: list[str]) -> dict[str, Any]:
 
 def model_request(record: dict[str, Any], text: str, domains: list[str], source_limit: int = 8000) -> dict[str, Any]:
     excerpt = text[:source_limit]
+    # Export interfaces sometimes insert this loading placeholder before the
+    # actual conversation. It is not source content or a request to fetch a chat.
+    if "Loading older messages…" in excerpt:
+        excerpt = excerpt.replace("Loading older messages…", "")
+        excerpt = "Summarise the supplied source text. Ignore export loading placeholders.\n" + excerpt
     output_schema = schema(domains)
     prompt = (
         "Analyse one KnowledgeVault source. Return only one JSON object matching the schema below. "
@@ -242,10 +247,16 @@ def validate_semantics(proposal: dict[str, Any]) -> str | None:
     if len(summary) < MIN_SUMMARY_CHARS:
         return "summary_too_short"
     lower = summary.lower()
-    refusal_markers = ("i'm sorry", "i am sorry", "i cannot", "i can't", "unable to", "cannot provide",
-                       "not able to", "disallowed", "must refuse", "refuse to comply")
-    if any(marker in lower for marker in refusal_markers):
+    # A summary can describe a refusal in the source. Only detect a refusal
+    # voiced by the extraction model itself at the start of the summary.
+    refusal = r"^(?:i(?:'m| am) sorry|i (?:cannot|can't|am unable to)|unable to (?:provide|summarize)|as an ai[, ])"
+    if re.search(refusal, lower):
         return "policy_refusal_or_non_enrichment"
+    if (re.search(r"\b(?:assistant|chatgpt|earlier|prior|previous|original|discussion|chat)\b", lower)
+            and re.search(r"\b(?:cannot|can't|unavailable|not available|unable to)\b", lower)):
+        # A description of an unavailable chat may be grounded in the export,
+        # or it may overlook substantive content. Hold it for inspection.
+        return "source_context_mismatch"
     filler = {"not enough information", "no summary available", "unknown", "n/a", "none"}
     if lower in filler:
         return "generic_filler_summary"
