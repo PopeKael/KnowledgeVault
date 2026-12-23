@@ -355,15 +355,13 @@ def inbox_manifest(root: Path) -> dict:
 def matching_unfinished_run(root: Path) -> Path | None:
     """Resume only an unpublished checkpoint for the current Inbox sources."""
     current = {r["stable_source_id"] for r in inbox_manifest(root)["records"]}
-    if not current:
-        return None
     candidates = []
     for path, state in daily_states(root):
         run = path.parent
         manifest_path = run / "source-manifest.json"
         if (state.get("run_status") != "processing" or not manifest_path.is_file()
                 or (run / "completion-report.json").is_file()
-                or state.get("integration_complete")):
+                or state.get("publication_complete")):
             continue
         try:
             manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
@@ -371,8 +369,28 @@ def matching_unfinished_run(root: Path) -> Path | None:
             completed = set(state.get("completed", {}))
         except (OSError, ValueError, KeyError, TypeError):
             continue
-        if ids and (current == ids or current == ids - completed):
-            candidates.append((len(completed), str(state.get("updated_at", "")), run))
+        if state.get("integration_complete"):
+            # Integration moves the sources before embedding and publication.
+            # An empty Inbox can therefore be the expected state of an
+            # interrupted publication. Resume only with a complete, intact
+            # staged publication and verified relocated source revisions.
+            if (current or not ids or completed != ids
+                    or not (run / "publication-manifest.json").is_file()
+                    or not (run / "publication/00_System/library.json").is_file()):
+                continue
+            locations = state.get("integrated_paths", {})
+            try:
+                for record in manifest["records"]:
+                    source = (root / locations[record["stable_source_id"]]).resolve()
+                    source.relative_to(root.resolve())
+                    if (source.parent not in {(root / "Processed").resolve(), (root / "Failed").resolve()}
+                            or content_hash(source.read_text(encoding="utf-8-sig")) != record["canonical_content_sha256"]):
+                        raise ValueError("Relocated source does not match the checkpoint.")
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+        elif not current or not ids or not (current == ids or current == ids - completed):
+            continue
+        candidates.append((len(completed), str(state.get("updated_at", "")), run))
     return max(candidates, default=(0, "", None), key=lambda item: item[:2])[2]
 
 
