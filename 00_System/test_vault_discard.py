@@ -176,6 +176,20 @@ class DiscardTests(unittest.TestCase):
         self.assertFalse(checkpoint.exists())
         self.assertEqual(report.read_text(encoding="utf-8"), "- Failed/other.md\n")
 
+    def test_consecutive_discards_update_queue_and_preserve_remaining_index(self):
+        self.indexed()
+        other = {**self.row, "stable_source_id": "source:other", "canonical_content_sha256": self.other_digest,
+                 "path": "Failed/other.md"}
+        with patch.object(review, "current_unresolved", return_value=[self.row, other]):
+            first = review.resolve(self.root, self.key, "discard", confirmed=True)
+            self.assertEqual(first["operation_status"], "complete", first.get("error"))
+            self.assertEqual(first["outstanding_review_count"], 1)
+            self.assertEqual(set(load_index(self.root)["entries"]), {"other"})
+            second = review.resolve(self.root, review.key(other), "discard", confirmed=True)
+            self.assertEqual(second["operation_status"], "complete", second.get("error"))
+            self.assertEqual(second["outstanding_review_count"], 0)
+            self.assertFalse(load_index(self.root)["entries"])
+
 
 if __name__ == "__main__":
     unittest.main()
