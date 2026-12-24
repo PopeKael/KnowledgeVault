@@ -16,7 +16,7 @@ from vault_rebuild import content_hash
 from run_rebuild import atomic_json
 
 HISTORY = Path("00_System/Data/vault-v2/review-decisions")
-TERMINAL = {"retain", "archive", "retry"}
+TERMINAL = {"retain", "archive", "retry", "discard"}
 
 
 def timestamp():
@@ -51,11 +51,15 @@ def record_event(root, row, action, **extra):
 
 
 def queue(root):
+    from vault_discard import blocks, pending_rows
     decisions = {}
     for event in history(root):
         if event["action"] in TERMINAL:
             decisions[event["key"]] = event
-    rows = [dict(row, key=key(row)) for row in current_unresolved(root) if key(row) not in decisions]
+    blocked = blocks(root)
+    rows = [dict(row, key=key(row)) for row in current_unresolved(root)
+            if key(row) not in decisions and row["canonical_content_sha256"] not in blocked]
+    rows.extend(dict(row, key=key(row), discard_pending=True) for row in pending_rows(root))
     # Recent daily exceptions appear first, with stable ordering within each run.
     return sorted(rows, key=lambda r: (r["state_reference"], r["path"]), reverse=True)
 
@@ -73,6 +77,17 @@ def source_record(root, row):
 
 
 def detail(root, row):
+    if row.get("discard_pending"):
+        return dict(row, title=Path(row["path"]).stem, date=None, ingestion_at=None,
+                    source="Discard cleanup is pending. The source may already have been removed.",
+                    processing_status="Discard cleanup pending", explanation="A previous discard was interrupted.",
+                    recommendation="Continue discard to finish verified cleanup.",
+                    assessment={"layer": "cleanup", "problem": "A previous discard was interrupted.",
+                    "source_note": "The revision is blocked from processing.", "recommendation": "Continue discard cleanup.",
+                    "recommendation_reason": "Cleanup must finish before the review is resolved.",
+                    "alternative": "Inspect the cleanup error before retrying.", "uncertainty": "Source availability may have changed.",
+                    "evidence_summary": "A durable discard block exists."},
+                    evidence={"retrieval_status": "Cleanup pending"})
     path = source_file(root, row)
     text = path.read_text(encoding="utf-8-sig")
     record, outcome, capture = source_record(root, row)
@@ -146,6 +161,12 @@ def detail(root, row):
         assessment["recommendation_reason"] = "Entity validation failures can be recoverable through a fresh extraction. The retry path keeps the review open unless validation and publication verification succeed."
         assessment["alternative"] = "If retry still fails and the source is useful, retain and index it without AI enrichment."
         assessment["uncertainty"] = "Specific validation details were not recorded and are unavailable." if not capture.get("error") else "The recorded validation details should be checked before retry."
+    body = source_body.strip()
+    if reason == "summary_too_short" and len(body) < 40:
+        assessment["recommendation"] = "Consider Discard document if the source contains no useful knowledge."
+        assessment["recommendation_reason"] = "The source body is very short and the summary failed the length check. Inspect the source before deciding."
+        assessment["alternative"] = "Retain and index the source if the short text is useful."
+        assessment["uncertainty"] = "Length alone does not establish that the source has no value."
     return dict(row, title=title, date=created, ingestion_at=outcome.get("completed_at"), source=text, explanation=explanation,
                 processing_status=outcome.get("status", row.get("outcome_status", "historical status unavailable")),
                 evidence=evidence,
@@ -165,6 +186,8 @@ def copy_preserved(source, dest, expected):
 
 
 def require_outstanding(root, row):
+    from vault_discard import assert_allowed
+    assert_allowed(root, [row])
     if any(event["key"] == key(row) and event["action"] in TERMINAL for event in history(root)):
         raise ValueError("This source has already been resolved. Refresh the queue.")
 
@@ -260,11 +283,39 @@ def retrieval_verification(root, sid, source_hash):
             "verified": bool(expected_ids) and expected_ids == valid_ids}
 
 
-def resolve(root, identifier, action):
+def resolve(root, identifier, action, *, confirmed=False):
     rows = {r["key"]: r for r in queue(root)}
     if identifier not in rows:
+        if action == "discard" and confirmed is True:
+            from vault_discard import blocks
+            previous = next((b for b in blocks(root).values() if b.get("review_key") == identifier and b.get("state") == "complete"), None)
+            if previous:
+                return {"action": "discard", "title": "Discarded document", "operation_status": "complete",
+                        "review_resolved": True, "additional_action_required": False,
+                        "outstanding_review_count": len(rows), "retrieval": {"verified": True, "catalogue_active": False},
+                        **previous["result"]}
         raise ValueError("Record is no longer outstanding. Refresh the queue.")
     row = rows[identifier]
+    if action == "discard":
+        from vault_discard import discard
+        if confirmed is not True:
+            raise ValueError("Explicit confirmation is required to discard a document.")
+        report = {"report_version": 1, "action": "discard", "title": "Discarded document", "operations": []}
+        try:
+            result = discard(root, row, confirmed=True)
+            report.update(result, operation_status="complete", review_resolved=True, additional_action_required=False,
+                          outstanding_review_count=len(queue(root)), final_extraction_status="Removed",
+                          retrieval={"verified": True, "catalogue_active": False, "detail": "Discard exclusion verified."},
+                          operations=[{"operation": "Delete source and associated records", "status": "verified"},
+                                      {"operation": "Verify retrieval exclusion", "status": "verified"}])
+        except Exception as exc:
+            report.update(operation_status="error", error=str(exc), review_resolved=False, additional_action_required=True,
+                          outstanding_review_count=len(queue(root)), retrieval={"verified": False},
+                          operations=[{"operation": "Discard cleanup", "status": "failed", "detail": str(exc)}])
+        report["completed_at"] = timestamp()
+        return report
+    if row.get("discard_pending"):
+        raise ValueError("Discard cleanup is pending. Continue the discard before using another action.")
     try:
         source = source_file(root, row)
         info = detail(root, row)
@@ -385,7 +436,8 @@ def main():
     parser.add_argument("--vault", type=Path, required=True)
     parser.add_argument("command", choices=("list", "detail", "resolve", "history"))
     parser.add_argument("--key")
-    parser.add_argument("--action", choices=("retry", "retain", "archive", "defer"))
+    parser.add_argument("--action", choices=("retry", "retain", "archive", "defer", "discard"))
+    parser.add_argument("--confirm-discard", action="store_true")
     args = parser.parse_args()
     root = args.vault.resolve()
     os.environ["ARIADNE_VAULT_ROOT"] = str(root)
@@ -405,6 +457,11 @@ def main():
                                 "retrieval": report.get("retrieval"), "error": report.get("error")})
             elif event.get("action") not in {"publication_started", "retry_result"}:
                 entries.append({k: event.get(k) for k in ("event_id", "at", "action", "source_path", "destination", "status", "reason") if k in event})
+        from vault_discard import blocks
+        for block in blocks(root).values():
+            if block.get("state") == "complete":
+                entries.append({"at": block.get("completed_at"), "action": "discard", "status": "verified",
+                                "content_sha256": block["content_sha256"], **block["result"]})
         print(json.dumps(entries, ensure_ascii=True))
     elif args.command == "list":
         rows = queue(root)
@@ -412,6 +469,9 @@ def main():
         for row in rows:
             path = Path(row["path"])
             import re
+            if row.get("discard_pending"):
+                result.append({k: row.get(k) for k in ("key", "path", "reason", "outcome_status", "discard_pending")} | {"title": "Discard cleanup pending"})
+                continue
             with (root / path).open(encoding="utf-8-sig") as handle:
                 header = handle.read(4096)
             match = re.search(r'^title:\s*(.+)$', header, re.M)
@@ -424,7 +484,7 @@ def main():
             raise ValueError("Record is no longer outstanding.")
         print(json.dumps(detail(root, row), ensure_ascii=True))
     else:
-        result = resolve(root, args.key, args.action)
+        result = resolve(root, args.key, args.action, confirmed=args.confirm_discard)
         print(json.dumps({"ok": result.get("operation_status") != "error", "report": result}, ensure_ascii=True))
 
 

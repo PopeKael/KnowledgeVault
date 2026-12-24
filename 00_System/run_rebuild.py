@@ -144,7 +144,7 @@ def materialise(output: Path, state: dict[str, Any]) -> None:
     atomic_json(output / "state.json", state)
 
 
-def main() -> int:
+def _main() -> int:
     parser = argparse.ArgumentParser(description="Run or resume the review-only rebuild.")
     parser.add_argument("--vault", type=Path, default=default_vault_root())
     parser.add_argument("--pilot", action="store_true", help="Use the fixed 12-source pilot instead of all readable sources.")
@@ -193,6 +193,17 @@ def main() -> int:
         return 130
     print("Rebuild run complete. It is safe to close PowerShell.")
     return 0
+
+
+def main() -> int:
+    from rebuild_lock import ingestion_lock
+    if "--help" in sys.argv or "-h" in sys.argv:
+        return _main()
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--vault", type=Path, default=default_vault_root())
+    args, _ = parser.parse_known_args()
+    with ingestion_lock(args.vault.resolve()):
+        return _main()
 
 
 if __name__ == "__main__":

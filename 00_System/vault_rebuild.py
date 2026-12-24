@@ -207,6 +207,7 @@ def validate_records(records: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def build_manifest(root: Path) -> dict[str, Any]:
+    from vault_discard import is_discarded
     records: list[dict[str, Any]] = []
     for folder in SOURCE_FOLDERS:
         directory = root / folder
@@ -215,7 +216,9 @@ def build_manifest(root: Path) -> dict[str, Any]:
         for path in sorted(directory.glob("*.md"), key=lambda item: item.name.lower()):
             if path.name.lower() == "readme.md":
                 continue
-            records.append(source_record(root, folder, path))
+            record = source_record(root, folder, path)
+            if not is_discarded(root, record.get("canonical_content_sha256")):
+                records.append(record)
     records.sort(key=lambda item: (str(item.get("stable_source_id")), item["relative_path"].lower()))
     validation = validate_records(records)
     return {"schema_version": SCHEMA_VERSION, "source_folders": list(SOURCE_FOLDERS), "records": records, "validation": validation}

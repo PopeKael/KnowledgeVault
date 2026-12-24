@@ -380,6 +380,8 @@ def main() -> int:
     output_root = run_dir / "publication" if args.stage_publication else root
     state = load_json(run_dir / "state.json")
     manifest = load_json(run_dir / "source-manifest.json")
+    from vault_discard import assert_allowed
+    assert_allowed(root, manifest["records"])
     catalogue_run = load_json(run_dir / "catalogue.json")
     if args.reconcile_movement_report:
         reconcile_movement_report(root, manifest, {r["stable_source_id"]: r for r in catalogue_run})
@@ -423,6 +425,8 @@ def main() -> int:
         write_json(movement_path, [combined_moves[sid] for sid in sorted(combined_moves)])
     movement_by_id = {x["stable_source_id"]: x for x in movement_rows}
     existing = load_json(root / "00_System/library.json") if args.merge_existing and (root / "00_System/library.json").exists() else None
+    if existing:
+        assert_allowed(root, existing)
     active = build_library(root, manifest["records"], outcomes, movement_by_id, existing)
     if args.merge_existing:
         lineage_path = root / DATA_REL / "revision-lineage.json"
@@ -482,6 +486,11 @@ def publish_staged(root: Path, run_dir: Path) -> None:
 
     The library is replaced last. Replaying after interruption is safe.
     """
+    from vault_discard import assert_allowed
+    assert_allowed(root, load_json(run_dir / "source-manifest.json")["records"])
+    staged_library = run_dir / "publication/00_System/library.json"
+    if staged_library.is_file():
+        assert_allowed(root, load_json(staged_library))
     manifest = load_json(run_dir / "publication-manifest.json")
     stage = run_dir / "publication"
     rows = manifest["files"]

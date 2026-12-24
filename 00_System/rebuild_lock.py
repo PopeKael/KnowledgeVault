@@ -10,7 +10,7 @@ from typing import Iterator
 
 
 @contextmanager
-def ingestion_lock(root: Path) -> Iterator[Path]:
+def ingestion_lock(root: Path, *, allow_discard_pending: bool = False) -> Iterator[Path]:
     """Prevent concurrent daily/remediation runs without deleting a stale lock."""
     path = root / "Logs" / "vault-v2-ingest.lock"
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -25,6 +25,10 @@ def ingestion_lock(root: Path) -> Iterator[Path]:
             handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
+        if not allow_discard_pending:
+            from vault_discard import pending_rows
+            if pending_rows(root):
+                raise RuntimeError("Discard cleanup is pending. Complete it before running Vault writers.")
         yield path
     finally:
         try:

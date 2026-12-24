@@ -48,6 +48,8 @@ def _preserve_segment_profile(segment_path: Path, previous: dict[str, Any]) -> P
 
 def run_record(root: Path, record: dict[str, Any], domains: list[str]) -> tuple[dict[str, Any], dict[str, Any]]:
     """Cover the complete Inbox source using v2 spans and existing v1 handling."""
+    from vault_discard import assert_allowed
+    assert_allowed(root, [record])
     control = ACTIVE_CONTROL
     source_path = root / record["relative_path"]
     if not source_path.is_file() and control:
@@ -331,6 +333,7 @@ def filter_v2_accounted_sources(root: Path, records: list[dict[str, Any]]) -> tu
 
 
 def inbox_manifest(root: Path) -> dict:
+    from vault_discard import assert_allowed
     records = []
     inbox = root / "Inbox"
     for path in sorted(inbox.glob("*.md"), key=lambda item: item.name.lower()):
@@ -338,6 +341,7 @@ def inbox_manifest(root: Path) -> dict:
             continue
         from vault_rebuild import source_record
         records.append(source_record(root, "Inbox", path))
+    assert_allowed(root, records)
     snapshot = [{k: r.get(k) for k in ("relative_path", "canonical_content_sha256")} for r in records]
     records, v2_selection = filter_v2_accounted_sources(root, records)
     library = json.loads((root / "00_System/library.json").read_text(encoding="utf-8-sig")) if (root / "00_System/library.json").is_file() else []
@@ -485,6 +489,8 @@ def _main() -> int:
             output = args.resume.resolve()
             output.relative_to(root / DATA_REL)
             manifest = json.loads((output / "source-manifest.json").read_text(encoding="utf-8-sig"))
+            from vault_discard import assert_allowed
+            assert_allowed(root, manifest["records"])
             saved_state = json.loads((output / "state.json").read_text(encoding="utf-8-sig"))
             for record in manifest["records"]:
                 source = root / saved_state.get("integrated_paths", {}).get(record["stable_source_id"], record["relative_path"])
