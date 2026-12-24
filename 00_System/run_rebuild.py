@@ -80,6 +80,8 @@ def now() -> str:
 
 def run_record(root: Path, record: dict[str, Any], domains: list[str], *,
                source_text: str | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
+    from vault_discard import assert_allowed
+    assert_allowed(root, [record])
     text = source_text if source_text is not None else (root / record["relative_path"]).read_text(encoding="utf-8-sig")
     attempts: list[dict[str, Any]] = []
     raw = None

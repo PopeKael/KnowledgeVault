@@ -333,14 +333,16 @@ def filter_v2_accounted_sources(root: Path, records: list[dict[str, Any]]) -> tu
 
 
 def inbox_manifest(root: Path) -> dict:
-    from vault_discard import assert_allowed
+    from vault_discard import assert_allowed, is_discarded
     records = []
     inbox = root / "Inbox"
     for path in sorted(inbox.glob("*.md"), key=lambda item: item.name.lower()):
         if path.name.lower() == "readme.md":
             continue
         from vault_rebuild import source_record
-        records.append(source_record(root, "Inbox", path))
+        record = source_record(root, "Inbox", path)
+        if not is_discarded(root, record.get("canonical_content_sha256")):
+            records.append(record)
     assert_allowed(root, records)
     snapshot = [{k: r.get(k) for k in ("relative_path", "canonical_content_sha256")} for r in records]
     records, v2_selection = filter_v2_accounted_sources(root, records)

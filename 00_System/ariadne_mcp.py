@@ -98,7 +98,9 @@ def load_library() -> list[dict[str, Any]]:
         raise RuntimeError(f"Authoritative library index is invalid JSON: {exc}") from exc
     if not isinstance(data, list):
         raise RuntimeError("Authoritative library index must contain a JSON array.")
-    records = [item for item in data if isinstance(item, dict)]
+    from vault_discard import blocked_hashes
+    excluded = blocked_hashes(ROOT)
+    records = [item for item in data if isinstance(item, dict) and item.get("content_sha256") not in excluded]
     for record in records:
         record["chronology"] = normalized_chronology(record)
     return records

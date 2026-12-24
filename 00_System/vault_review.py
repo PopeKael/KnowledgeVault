@@ -79,7 +79,7 @@ def source_record(root, row):
 def detail(root, row):
     if row.get("discard_pending"):
         return dict(row, title=Path(row["path"]).stem, date=None, ingestion_at=None,
-                    source="Discard cleanup is pending. The source may already have been removed.",
+                    source="Discard is pending. The source may already be in Failed/Discarded.",
                     processing_status="Discard cleanup pending", explanation="A previous discard was interrupted.",
                     recommendation="Continue discard to finish verified cleanup.",
                     assessment={"layer": "cleanup", "problem": "A previous discard was interrupted.",
@@ -198,7 +198,7 @@ def publish(root, row, proposal, mode):
     from ariadne_embeddings import build_index, load_index, DEFAULT_MODEL
     from ariadne_mcp import chunk_records
     from rebuild_lock import ingestion_lock
-    with ingestion_lock(root):
+    with ingestion_lock(root, operation="review"):
         require_outstanding(root, row)
         source = source_file(root, row)
         record, _, _ = source_record(root, row)
@@ -300,18 +300,18 @@ def resolve(root, identifier, action, *, confirmed=False):
         from vault_discard import discard
         if confirmed is not True:
             raise ValueError("Explicit confirmation is required to discard a document.")
-        report = {"report_version": 1, "action": "discard", "title": "Discarded document", "operations": []}
+        report = {"report_version": 1, "action": "discard", "title": Path(row["path"]).stem, "operations": []}
         try:
             result = discard(root, row, confirmed=True)
             report.update(result, operation_status="complete", review_resolved=True, additional_action_required=False,
-                          outstanding_review_count=len(queue(root)), final_extraction_status="Removed",
-                          retrieval={"verified": True, "catalogue_active": False, "detail": "Discard exclusion verified."},
-                          operations=[{"operation": "Delete source and associated records", "status": "verified"},
-                                      {"operation": "Verify retrieval exclusion", "status": "verified"}])
+                          outstanding_review_count=len(queue(root)), final_extraction_status="Source retained in Failed/Discarded",
+                          retrieval={"verified": True, "catalogue_active": False, "detail": "Logical retrieval exclusion verified."},
+                          operations=[{"operation": "Move and verify original source", "status": "verified"},
+                                      {"operation": "Record disposition and verify retrieval exclusion", "status": "verified"}])
         except Exception as exc:
             report.update(operation_status="error", error=str(exc), review_resolved=False, additional_action_required=True,
                           outstanding_review_count=len(queue(root)), retrieval={"verified": False},
-                          operations=[{"operation": "Discard cleanup", "status": "failed", "detail": str(exc)}])
+                          operations=[{"operation": "Logical discard", "status": "failed", "detail": str(exc)}])
         report["completed_at"] = timestamp()
         return report
     if row.get("discard_pending"):
@@ -347,7 +347,7 @@ def resolve(root, identifier, action, *, confirmed=False):
             report["operations"].append({"operation": "Record deferral", "status": "verified"})
         elif action == "archive":
             from rebuild_lock import ingestion_lock
-            with ingestion_lock(root):
+            with ingestion_lock(root, operation="review"):
                 require_outstanding(root, row)
                 dest = root / "Archive/Review" / (key(row)[:12] + "--" + source.name)
                 copy_preserved(source, dest, row["canonical_content_sha256"])
