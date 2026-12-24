@@ -43,6 +43,26 @@ class ReviewTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             review.resolve(self.root, self.key, "archive")
 
+    def test_two_disposable_documents_resolve_serially_and_remain_in_history(self):
+        second_source = self.root / "Failed/second.md"
+        second_source.write_text("---\ntitle: Second example\n---\nSecond useful source.\n", encoding="utf-8")
+        second = {**self.row, "stable_source_id": "url:second",
+                  "canonical_content_sha256": review.content_hash(second_source.read_text(encoding="utf-8")),
+                  "path": "Failed/second.md"}
+        review.current_unresolved.return_value = [self.row, second]
+        first_report = review.resolve(self.root, self.key, "archive")
+        second_report = review.resolve(self.root, review.key(second), "archive")
+        self.assertEqual(first_report["outstanding_review_count"], 1)
+        self.assertEqual(second_report["outstanding_review_count"], 0)
+        self.assertTrue(first_report["review_resolved"])
+        self.assertTrue(second_report["review_resolved"])
+        self.assertTrue(self.source.is_file())
+        self.assertTrue(second_source.is_file())
+        reports = [event["report"] for event in review.history(self.root) if event["action"] == "operation_report"]
+        self.assertEqual({report["title"] for report in reports}, {"Example", "Second example"})
+        self.assertEqual(len(reports), 2)
+        self.assertFalse(review.queue(self.root))
+
     def test_completed_report_persists_after_queue_resolution(self):
         def publish_and_resolve(root, row, proposal, mode):
             review.record_event(root, row, mode, destination="Processed/source.md")
