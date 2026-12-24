@@ -176,6 +176,44 @@ class ReviewTests(unittest.TestCase):
                          "source_context_mismatch")
         self.assertIsNone(validate_semantics({"summary": "The workflow records decisions, test results and the next steps for the project."}))
 
+    def test_policy_assessment_exposes_context_limit_without_claiming_semantic_certainty(self):
+        state = {"completed": {"url:example": {
+            "record": {"title": "Example"},
+            "outcome": {"status": "manual_review", "reason": "policy_refusal_or_non_enrichment"},
+            "capture": {"final_attempt": {"message_content": "The earlier assistant said: I cannot provide that."}}
+        }}}
+        (self.root / "state.json").write_text(json.dumps(state), encoding="utf-8")
+        row = {**self.row, "reason": "policy_refusal_or_non_enrichment"}
+        assessment = review.detail(self.root, row)["assessment"]
+        self.assertTrue(assessment["source_available"])
+        self.assertIn("cannot determine", assessment["uncertainty"])
+        self.assertIn("refusal-like wording", assessment["evidence_summary"])
+        self.assertIn("Retry extraction", assessment["recommendation"])
+
+    def test_invalid_entity_assessment_recommends_scoped_retry_and_names_missing_evidence(self):
+        state = {"completed": {"url:example": {
+            "record": {"title": "Example"}, "outcome": {"status": "manual_review", "reason": "invalid_entities"}, "capture": {}
+        }}}
+        (self.root / "state.json").write_text(json.dumps(state), encoding="utf-8")
+        assessment = review.detail(self.root, {**self.row, "reason": "invalid_entities"})["assessment"]
+        self.assertEqual(assessment["layer"], "validation")
+        self.assertEqual(assessment["recommendation"], "Retry extraction for this document.")
+        self.assertIn("unavailable", assessment["uncertainty"])
+
+    def test_refusal_wording_present_in_source_is_not_assumed_to_be_a_model_refusal(self):
+        content = "---\ntitle: Conversation record\n---\nThe earlier assistant said, I cannot provide that. The conversation continued with useful project notes."
+        self.source.write_text(content, encoding="utf-8")
+        state = {"completed": {"url:example": {
+            "record": {"title": "Conversation record"},
+            "outcome": {"status": "manual_review", "reason": "policy_refusal_or_non_enrichment"},
+            "capture": {"final_attempt": {"message_content": "The source records the earlier response: I cannot provide that."}}
+        }}}
+        (self.root / "state.json").write_text(json.dumps(state), encoding="utf-8")
+        row = {**self.row, "canonical_content_sha256": review.content_hash(content), "reason": "policy_refusal_or_non_enrichment"}
+        assessment = review.detail(self.root, row)["assessment"]
+        self.assertIn("retain and index", assessment["recommendation"])
+        self.assertIn("cannot show", assessment["recommendation_reason"])
+
     def test_export_placeholder_is_not_a_request(self):
         request = model_request({"stable_source_id": "test", "title": "Example", "source_type": "markdown"},
                                 "Loading older messages…\nUseful source material.", ["Projects"])

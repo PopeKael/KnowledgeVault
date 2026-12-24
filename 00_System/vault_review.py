@@ -88,6 +88,8 @@ def detail(root, row):
         "invalid_json_in_model_response": "The model returned invalid structured data.",
     }.get(reason, "The pipeline held this record for inspection. See the diagnostic reason below.")
     attempt = capture.get("final_attempt") or {}
+    final_content = str(attempt.get("message_content") or "")
+    source_body = re.sub(r"\A---\s*\n.*?\n---\s*\n", "", text, count=1, flags=re.S)
     active = next((item for item in read_json(root / "00_System/library.json", [])
                    if item.get("document_id") == row["stable_source_id"]
                    and item.get("content_sha256") == row["canonical_content_sha256"]), None)
@@ -105,10 +107,49 @@ def detail(root, row):
     if not created:
         created_match = re.search(r'^created:\s*(.+)$', text[:4096], re.M)
         created = created_match.group(1).strip().strip('"') if created_match else None
+    layer = "validation" if reason in {"invalid_entities", "invalid_people", "invalid_domain_proposal"} else \
+            "extraction" if reason in {"policy_refusal_or_non_enrichment", "empty_model_response", "invalid_json_in_model_response", "model_output_truncated"} else "pipeline classification"
+    assessment = {
+        "problem": explanation,
+        "layer": layer,
+        "source_available": True,
+        "source_note": "The original source is present and its content hash matches the queued revision. This confirms preservation, not that the content is useful.",
+        "recommendation": "Inspect the source and captured output before deciding.",
+        "recommendation_reason": "The recorded reason alone does not establish whether the source is useful or the extraction is correct.",
+        "alternative": "If the source is useful but enrichment remains unreliable, retain and index the source without AI enrichment.",
+        "uncertainty": "Semantic judgement has not been performed by this deterministic assessment. Treat its interpretation as uncertain.",
+    }
+    if reason == "policy_refusal_or_non_enrichment":
+        if final_content:
+            refusal_terms = ("i cannot", "i can't", "cannot help", "unable to", "i’m sorry", "i'm sorry")
+            output_refusal = any(term in final_content.casefold() for term in refusal_terms)
+            source_refusal = any(term in source_body.casefold() for term in refusal_terms)
+            assessment["evidence_summary"] = (
+                "Captured extraction contains refusal-like wording; matching wording " +
+                ("also appears" if source_refusal else "was not found") + " in the source text."
+            ) if output_refusal else "Captured extraction is available, but the refusal detector's exact matched phrase is not recorded."
+            if output_refusal and source_refusal:
+                assessment["recommendation"] = "Inspect the surrounding source. If it is useful as a record, retain and index it without AI enrichment."
+                assessment["recommendation_reason"] = "The refusal-like wording occurs in both the extraction and original source, so this check cannot show that the model refused the task instead of describing source content."
+                assessment["alternative"] = "Retry extraction if the surrounding source shows the model failed to produce a useful summary."
+                assessment["uncertainty"] = "Text matching cannot determine whether the extraction faithfully describes historical refusal content or is itself a refusal."
+            else:
+                assessment["recommendation"] = "Retry extraction for a fresh, validated summary." if output_refusal else "Inspect the source and captured output; the recorded refusal match cannot be independently reproduced."
+                assessment["recommendation_reason"] = "The extraction output is available and the source remains preserved; retry is scoped to this document and does not replace the source unless validation succeeds."
+                assessment["uncertainty"] = "Text matching cannot determine whether refusal wording is a direct refusal or a faithful description of historical source content."
+        else:
+            assessment["evidence_summary"] = "No captured final extraction text is available for contextual comparison."
+            assessment["uncertainty"] = "The historical capture does not include final extraction text, so the refusal classification cannot be checked against the source."
+    elif reason == "invalid_entities":
+        assessment["evidence_summary"] = "The recorded category indicates entity validation failed. Specific invalid entities are " + ("not recorded." if not capture.get("error") else "shown in the diagnostic evidence.")
+        assessment["recommendation"] = "Retry extraction for this document."
+        assessment["recommendation_reason"] = "Entity validation failures can be recoverable through a fresh extraction. The retry path keeps the review open unless validation and publication verification succeed."
+        assessment["alternative"] = "If retry still fails and the source is useful, retain and index it without AI enrichment."
+        assessment["uncertainty"] = "Specific validation details were not recorded and are unavailable." if not capture.get("error") else "The recorded validation details should be checked before retry."
     return dict(row, title=title, date=created, ingestion_at=outcome.get("completed_at"), source=text, explanation=explanation,
                 processing_status=outcome.get("status", row.get("outcome_status", "historical status unavailable")),
                 evidence=evidence,
-                recommendation="Inspect the original before choosing a disposition. Retain without enrichment if the source is useful.")
+                assessment=assessment, recommendation=assessment["recommendation"])
 
 
 def copy_preserved(source, dest, expected):
