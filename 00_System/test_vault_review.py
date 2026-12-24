@@ -19,44 +19,109 @@ class ReviewTests(unittest.TestCase):
         self.source.write_text("---\ntitle: Example\n---\nUseful source material.\n", encoding="utf-8")
         review_hash = review.content_hash(self.source.read_text(encoding="utf-8"))
         self.row = {"stable_source_id": "url:example", "canonical_content_sha256": review_hash,
-                    "path": "Failed/source.md", "state_reference": "state.json", "outcome_status": "manual_review"}
+                    "path": "Failed/source.md", "state_reference": "state.json", "outcome_status": "manual_review",
+                    "reason": "manual_review"}
         self.key = review.key(self.row)
         self.patch = patch.object(review, "current_unresolved", return_value=[self.row])
         self.patch.start()
         self.addCleanup(self.patch.stop)
 
     def test_defer_archive_persist_and_preserve(self):
-        review.resolve(self.root, self.key, "defer")
+        deferred = review.resolve(self.root, self.key, "defer")
+        self.assertFalse(deferred["review_resolved"])
+        self.assertEqual(deferred["operation_status"], "warning")
         self.assertEqual(len(review.queue(self.root)), 1)
-        review.resolve(self.root, self.key, "archive")
+        archived = review.resolve(self.root, self.key, "archive")
+        self.assertTrue(archived["review_resolved"])
+        self.assertEqual(archived["operation_status"], "complete")
         self.assertEqual(review.queue(self.root), [])
         self.assertTrue(self.source.is_file())
         events = review.history(self.root)
-        self.assertEqual([e["action"] for e in events], ["defer", "archive"])
-        self.assertEqual((self.root / events[-1]["destination"]).read_bytes(), self.source.read_bytes())
+        self.assertEqual([e["action"] for e in events],
+                         ["defer", "operation_report", "archive", "operation_report"])
+        self.assertEqual((self.root / events[-2]["destination"]).read_bytes(), self.source.read_bytes())
         with self.assertRaises(ValueError):
             review.resolve(self.root, self.key, "archive")
 
+    def test_completed_report_persists_after_queue_resolution(self):
+        def publish_and_resolve(root, row, proposal, mode):
+            review.record_event(root, row, mode, destination="Processed/source.md")
+            return {
+            "destination": "Processed/source.md", "retrieval": {
+                "verified": True, "catalogue_active": True, "indexed_chunks": 1,
+                "expected_chunks": 1, "index_model": "nomic-embed-text"}}
+        with patch.object(review, "publish", side_effect=publish_and_resolve):
+            report = review.resolve(self.root, self.key, "retain")
+        self.assertEqual(report["title"], "Example")
+        self.assertEqual(report["review_reason"], "manual_review")
+        self.assertEqual(report["operation_status"], "complete")
+        self.assertEqual(report["final_source_path"], "Processed/source.md")
+        self.assertTrue(report["original_preserved"])
+        saved = review.history(self.root)[-1]["report"]
+        self.assertEqual(saved, report)
+        self.assertFalse(review.queue(self.root))
+
     def test_changed_source_cannot_be_resolved(self):
         self.source.write_text("changed", encoding="utf-8")
-        with self.assertRaises(ValueError):
-            review.resolve(self.root, self.key, "archive")
-        self.assertEqual(review.history(self.root), [])
+        result = review.resolve(self.root, self.key, "archive")
+        self.assertEqual(result["operation_status"], "error")
+        self.assertFalse(result["original_preserved"])
+        self.assertEqual(review.history(self.root)[0]["action"], "operation_report")
 
     def test_retry_failure_stays_open(self):
         with patch.object(review, "source_record", return_value=({"stable_source_id": "url:example"}, {}, {})), \
              patch("daily_rebuild_ingest.run_record", return_value=({"status": "manual_review", "reason": "fixture"}, {"attempts": []})):
-            with self.assertRaises(ValueError):
-                review.resolve(self.root, self.key, "retry")
+            result = review.resolve(self.root, self.key, "retry")
+        self.assertEqual(result["operation_status"], "warning")
+        self.assertFalse(result["review_resolved"])
         self.assertEqual(len(review.queue(self.root)), 1)
-        self.assertEqual(review.history(self.root)[0]["action"], "retry_result")
+        self.assertEqual(review.history(self.root)[-1]["action"], "operation_report")
 
     def test_retain_uses_publication_and_preserves_source(self):
-        with patch.object(review, "publish") as publish:
+        with patch.object(review, "publish", return_value={"destination": "Processed/source.md",
+                       "retrieval": {"verified": True, "catalogue_active": True,
+                                     "indexed_chunks": 1, "expected_chunks": 1}}) as publish:
             review.resolve(self.root, self.key, "retain")
             self.assertEqual(publish.call_args.args[-1], "retain")
             self.assertEqual(publish.call_args.args[2]["entities"], [])
         self.assertTrue(self.source.is_file())
+        self.assertEqual(review.history(self.root)[-1]["action"], "operation_report")
+
+    def test_publication_failure_does_not_resolve_review(self):
+        record = {"document_id": "url:example", "title": "Example"}
+        active = {**record, "content_sha256": self.row["canonical_content_sha256"],
+                  "retrieval_status": "active", "processed_path": "Processed/source.md",
+                  "retrieval_metadata": {}}
+        (self.root / "00_System").mkdir()
+        with patch("integrate_rebuild.build_library", return_value=[active]), \
+             patch("ariadne_embeddings.load_index", return_value={"model": "nomic-embed-text", "entries": {}}), \
+             patch("ariadne_embeddings.build_index", return_value={"failed": 1}), \
+             patch("ariadne_mcp.chunk_records", return_value=[{"path": "Processed/source.md"}]), \
+             patch.object(review, "source_record", return_value=(record, {}, {})):
+            with self.assertRaisesRegex(RuntimeError, "Incremental embedding failed"):
+                review.publish(self.root, self.row, {}, "retain")
+        self.assertTrue(self.source.is_file())
+        self.assertEqual(len(review.queue(self.root)), 1)
+        self.assertFalse(any(e["action"] == "retain" for e in review.history(self.root)))
+
+    def test_existing_published_source_is_verified_without_duplicate_indexing(self):
+        active = {"document_id": "url:example", "content_sha256": self.row["canonical_content_sha256"],
+                  "retrieval_status": "active", "processed_path": "Processed/source.md"}
+        (self.root / "00_System").mkdir()
+        from run_rebuild import atomic_json
+        atomic_json(self.root / "00_System/library.json", [active])
+        (self.root / "Processed").mkdir()
+        (self.root / "Processed/source.md").write_bytes(self.source.read_bytes())
+        verified = {"verified": True, "catalogue_active": True, "indexed_chunks": 1,
+                    "expected_chunks": 1, "index_model": "nomic-embed-text"}
+        with patch.object(review, "retrieval_verification", return_value=verified), \
+             patch.object(review, "source_record", return_value=({"document_id": "url:example"}, {}, {})), \
+             patch("ariadne_embeddings.build_index") as build_index:
+            result = review.publish(self.root, self.row, {}, "retain")
+        self.assertTrue(result["already_published"])
+        self.assertEqual(result["destination"], "Processed/source.md")
+        build_index.assert_not_called()
+        self.assertEqual(review.queue(self.root), [])
 
     def test_refusal_and_description_are_distinct(self):
         self.assertEqual(validate_semantics({"summary": "I'm sorry, I cannot provide a summary of this source."}),

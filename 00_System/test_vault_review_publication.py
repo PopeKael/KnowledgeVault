@@ -40,7 +40,9 @@ class PublicationTests(unittest.TestCase):
             with patch.object(review, "current_unresolved", return_value=[row]):
                 with patch.object(review, "source_record", return_value=({"stable_source_id": "url:test"}, {}, {})):
                     with patch("daily_rebuild_ingest.run_record", return_value=({"status": "accepted", "proposal": {}}, {})):
-                        with patch.object(review, "publish") as publish:
+                        with patch.object(review, "publish", return_value={"destination": "Processed/source.md",
+                                "retrieval": {"verified": True, "catalogue_active": True,
+                                              "indexed_chunks": 1, "expected_chunks": 1}}) as publish:
                             review.resolve(root, review.key(row), "retry")
                             publish.assert_called_once()
             self.assertTrue(source.is_file())

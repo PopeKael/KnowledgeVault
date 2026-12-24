@@ -88,12 +88,26 @@ def detail(root, row):
         "invalid_json_in_model_response": "The model returned invalid structured data.",
     }.get(reason, "The pipeline held this record for inspection. See the diagnostic reason below.")
     attempt = capture.get("final_attempt") or {}
+    active = next((item for item in read_json(root / "00_System/library.json", [])
+                   if item.get("document_id") == row["stable_source_id"]
+                   and item.get("content_sha256") == row["canonical_content_sha256"]), None)
+    attempts = capture.get("attempts") or []
+    prior_attempts = [{"attempt": item.get("attempt"), "error": item.get("error"),
+                       "final_content": str(item.get("message_content") or "")[:1200],
+                       "latency_ms": (item.get("metrics") or {}).get("latency_ms")}
+                      for item in attempts[-8:]]
     evidence = {"reason": reason, "status": row.get("outcome_status"), "state_reference": row["state_reference"],
                 "attempt_count": outcome.get("attempt_count"), "final_content": attempt.get("message_content"),
-                "error": capture.get("error")}
-    return dict(row, title=title, date=record.get("created") or record.get("published") or
-                (re.search(r'^created:\s*(.+)$', text[:4096], re.M).group(1) if re.search(r'^created:\s*(.+)$', text[:4096], re.M) else None),
-                source=text, explanation=explanation, evidence=evidence,
+                "error": capture.get("error"), "previous_attempts": prior_attempts,
+                "retrieval_status": active.get("retrieval_status") if active else "not active in catalogue",
+                "processed_path": active.get("processed_path") if active else None}
+    created = record.get("created") or record.get("published")
+    if not created:
+        created_match = re.search(r'^created:\s*(.+)$', text[:4096], re.M)
+        created = created_match.group(1).strip().strip('"') if created_match else None
+    return dict(row, title=title, date=created, ingestion_at=outcome.get("completed_at"), source=text, explanation=explanation,
+                processing_status=outcome.get("status", row.get("outcome_status", "historical status unavailable")),
+                evidence=evidence,
                 recommendation="Inspect the original before choosing a disposition. Retain without enrichment if the source is useful.")
 
 
@@ -128,9 +142,27 @@ def publish(root, row, proposal, mode):
             raise ValueError("Original record metadata is unavailable.")
         library_path = root / "00_System/library.json"
         existing = read_json(library_path, [])
+        prior_active = next((r for r in existing if r.get("document_id") == row["stable_source_id"]
+                             and r.get("content_sha256") == row["canonical_content_sha256"]
+                             and r.get("retrieval_status") == "active"), None)
+        if prior_active:
+            verified = retrieval_verification(root, row["stable_source_id"], row["canonical_content_sha256"])
+            if not verified["verified"]:
+                raise RuntimeError("A matching catalogue record exists, but its retrieval index could not be verified.")
+            destination = prior_active.get("processed_path")
+            if not destination:
+                raise RuntimeError("The active catalogue record has no verified source path.")
+            published_source = (root / destination).resolve()
+            published_source.relative_to(root.resolve())
+            if not published_source.is_file() or content_hash(published_source.read_text(encoding="utf-8-sig")) != row["canonical_content_sha256"]:
+                raise RuntimeError("The active catalogue source file is missing or has changed.")
+            record_event(root, row, mode, destination=destination,
+                         index_report={"already_published": True}, retrieval=verified)
+            return {"destination": destination, "index_report": {"already_published": True},
+                    "retrieval": verified, "already_published": True}
         if any(r.get("document_id") == row["stable_source_id"] or
                r.get("content_sha256") == row["canonical_content_sha256"] for r in existing):
-            raise ValueError("An active matching source already exists. Refresh the queue.")
+            raise ValueError("A conflicting active source exists. Refresh the queue and inspect its identity.")
         old_index = load_index(root)
         if old_index is None or old_index.get("model") != DEFAULT_MODEL:
             raise ValueError("A compatible existing index is required for incremental publication.")
@@ -153,44 +185,159 @@ def publish(root, row, proposal, mode):
         if report.get("failed", 0) or report.get("failure_count", 0):
             raise RuntimeError("Incremental embedding failed. Source remains preserved and review stays open.")
         atomic_json(library_path, updated)
-        record_event(root, row, mode, destination=relative, index_report=report)
+        verified = retrieval_verification(root, sid, row["canonical_content_sha256"])
+        if not verified["verified"]:
+            raise RuntimeError("Publication completed, but catalogue and embedding verification did not pass. Review remains open.")
+        record_event(root, row, mode, destination=relative, index_report=report, retrieval=verified)
+        return {"destination": relative, "index_report": report, "retrieval": verified, "already_published": False}
+
+
+def retrieval_verification(root, sid, source_hash):
+    from ariadne_embeddings import load_index
+    from ariadne_mcp import chunk_records
+    library = read_json(root / "00_System/library.json", [])
+    active = next((r for r in library if r.get("document_id") == sid
+                   and r.get("content_sha256") == source_hash
+                   and r.get("retrieval_status") == "active"), None)
+    if not active:
+        return {"catalogue_active": False, "indexed_chunks": 0, "expected_chunks": None,
+                "verified": False}
+    index = load_index(root)
+    if not index:
+        return {"catalogue_active": True, "indexed_chunks": 0, "expected_chunks": None,
+                "verified": False}
+    expected = list(chunk_records([active], strict=True))
+    entries = [entry for entry in index.get("entries", {}).values()
+               if entry.get("document_id") == sid and entry.get("document_content_hash") == source_hash]
+    expected_ids = {(item.get("path"), item.get("chunk_id"), item.get("content_hash"), item.get("heading"))
+                    for item in expected}
+    valid_ids = {(item.get("path"), item.get("chunk_id"), item.get("content_hash"), item.get("heading"))
+                 for item in entries if isinstance(item.get("embedding"), list)
+                 and item.get("embedding") and item.get("path") == active.get("processed_path")}
+    return {"catalogue_active": True, "indexed_chunks": len(valid_ids),
+            "expected_chunks": len(expected), "index_model": index.get("model"),
+            "verified": bool(expected_ids) and expected_ids == valid_ids}
 
 
 def resolve(root, identifier, action):
-    from rebuild_lock import ingestion_lock
     rows = {r["key"]: r for r in queue(root)}
     if identifier not in rows:
         raise ValueError("Record is no longer outstanding. Refresh the queue.")
     row = rows[identifier]
-    source = source_file(root, row)
-    if action == "defer":
-        record_event(root, row, "defer")
-    elif action == "archive":
-        with ingestion_lock(root):
-            require_outstanding(root, row)
-            dest = root / "Archive/Review" / (key(row)[:12] + "--" + source.name)
-            copy_preserved(source, dest, row["canonical_content_sha256"])
-            record_event(root, row, "archive", destination=dest.relative_to(root).as_posix())
-    elif action == "retain":
+    try:
+        source = source_file(root, row)
         info = detail(root, row)
-        proposal = {"proposed_domains": [], "summary": "", "entities": [], "people": [],
-                    "concepts": [], "links": [], "confidence": 0, "notes": "Human retained source without enrichment."}
-        publish(root, row, proposal, "retain")
-    elif action == "retry":
-        from daily_rebuild_ingest import run_record
-        from run_rebuild_pilot import load_domains
-        record, _, _ = source_record(root, row)
-        record = dict(record, relative_path=row["path"])
-        outcome, capture = run_record(root, record, load_domains(root))
-        event_id = uuid.uuid4().hex
-        atomic_json(root / HISTORY / "evidence" / (event_id + ".json"), capture)
-        record_event(root, row, "retry_result", status=outcome["status"], reason=outcome.get("reason"), evidence_id=event_id)
-        if outcome["status"] != "accepted":
-            raise ValueError("Extraction remains unresolved: " + str(outcome.get("reason")))
-        publish(root, row, outcome["proposal"], "retry")
-    else:
-        raise ValueError("Unknown review action.")
-
+        record, prior_outcome, _ = source_record(root, row)
+    except Exception as exc:
+        report = {"report_version": 1, "key": identifier, "title": Path(row["path"]).stem,
+                  "source_path": row["path"], "action": action, "review_reason": row.get("reason"),
+                  "operations": [{"operation": action, "status": "failed", "detail": str(exc)}],
+                  "operation_status": "error", "error": str(exc), "original_preserved": False,
+                  "final_source_path": row["path"], "final_extraction_status": row.get("outcome_status"),
+                  "retrieval": {"verified": False, "detail": "No retrieval change could be verified."},
+                  "review_resolved": False, "additional_action_required": True,
+                  "outstanding_review_count": len(queue(root)), "completed_at": timestamp()}
+        record_event(root, row, "operation_report", report=report)
+        return report
+    title = info["title"]
+    reason = info["evidence"]["reason"]
+    report = {"report_version": 1, "key": identifier, "title": title,
+              "source_path": row["path"], "date": info.get("date"),
+              "ingestion_at": prior_outcome.get("completed_at"),
+              "action": action,
+              "review_reason": reason, "operations": [], "original_preserved": False,
+              "final_extraction_status": prior_outcome.get("status", "historical outcome unavailable"),
+              "retrieval": {"verified": False, "detail": "No retrieval change was requested."},
+              "review_resolved": False, "additional_action_required": True}
+    try:
+        if action == "defer":
+            record_event(root, row, "defer")
+            report["operations"].append({"operation": "Record deferral", "status": "verified"})
+        elif action == "archive":
+            from rebuild_lock import ingestion_lock
+            with ingestion_lock(root):
+                require_outstanding(root, row)
+                dest = root / "Archive/Review" / (key(row)[:12] + "--" + source.name)
+                copy_preserved(source, dest, row["canonical_content_sha256"])
+                if content_hash(dest.read_text(encoding="utf-8-sig")) != row["canonical_content_sha256"]:
+                    raise RuntimeError("Archived copy failed integrity verification.")
+                active_library = read_json(root / "00_System/library.json", [])
+                if any(item.get("document_id") == row["stable_source_id"] and
+                       item.get("content_sha256") == row["canonical_content_sha256"] and
+                       item.get("retrieval_status") == "active" for item in active_library):
+                    raise RuntimeError("An active catalogue entry still references this source; archive was not resolved.")
+                record_event(root, row, "archive", destination=dest.relative_to(root).as_posix())
+            report["final_source_path"] = dest.relative_to(root).as_posix()
+            report["original_preserved"] = content_hash(source.read_text(encoding="utf-8-sig")) == row["canonical_content_sha256"]
+            report["operations"].extend([
+                {"operation": "Copy source to review archive", "status": "verified"},
+                {"operation": "Verify archived and original source hashes", "status": "verified"},
+                {"operation": "Exclude source from active retrieval", "status": "verified"}])
+            report["retrieval"] = {"verified": True, "catalogue_active": False,
+                                   "detail": "Archived outside active retrieval. No active catalogue entry matched this source revision."}
+        elif action == "retain":
+            proposal = {"proposed_domains": [], "summary": "", "entities": [], "people": [],
+                        "concepts": [], "links": [], "confidence": 0,
+                        "notes": "Human retained source without enrichment."}
+            published = publish(root, row, proposal, "retain")
+            report["final_extraction_status"] = "retained without AI enrichment"
+            report["operations"].append({"operation": "Retain source without AI enrichment", "status": "verified"})
+            report["final_source_path"] = published["destination"]
+            report["original_preserved"] = content_hash(source.read_text(encoding="utf-8-sig")) == row["canonical_content_sha256"]
+            report["retrieval"] = published["retrieval"]
+            report["operations"].append({"operation": "Verify active catalogue and indexed chunks",
+                                         "status": "verified" if report["retrieval"]["verified"] else "failed",
+                                         **report["retrieval"]})
+        elif action == "retry":
+            from daily_rebuild_ingest import run_record
+            from run_rebuild_pilot import load_domains
+            retry_record = dict(record, relative_path=row["path"])
+            outcome, capture = run_record(root, retry_record, load_domains(root))
+            event_id = uuid.uuid4().hex
+            atomic_json(root / HISTORY / "evidence" / (event_id + ".json"), capture)
+            report["final_extraction_status"] = outcome.get("status", "unknown")
+            report["operations"].append({"operation": "Retry extraction",
+                                         "status": "verified" if outcome.get("status") == "accepted" else "warning",
+                                         "reason": outcome.get("reason"),
+                                         "attempt_count": outcome.get("attempt_count")})
+            record_event(root, row, "retry_result", status=outcome.get("status"),
+                         reason=outcome.get("reason"), evidence_id=event_id)
+            if outcome.get("status") == "accepted":
+                published = publish(root, row, outcome["proposal"], "retry")
+                report["final_source_path"] = published["destination"]
+                report["retrieval"] = published["retrieval"]
+                report["operations"].append({"operation": "Verify active catalogue and indexed chunks",
+                                             "status": "verified" if report["retrieval"]["verified"] else "failed",
+                                             **report["retrieval"]})
+            else:
+                report["final_source_path"] = row["path"]
+                report["retrieval"] = {"verified": True, "catalogue_active": False,
+                                       "detail": "No retrieval publication occurred because extraction remained unresolved."}
+        else:
+            raise ValueError("Unknown review action.")
+        report["original_preserved"] = report["original_preserved"] or (
+            source.is_file() and content_hash(source.read_text(encoding="utf-8-sig")) == row["canonical_content_sha256"])
+        outstanding = queue(root)
+        report["outstanding_review_count"] = len(outstanding)
+        report["review_resolved"] = identifier not in {item["key"] for item in outstanding}
+        if action == "defer":
+            report["review_resolved"] = False
+        failed = any(operation.get("status") == "failed" for operation in report["operations"])
+        report["operation_status"] = "error" if failed else "warning" if report["review_resolved"] is False else "complete"
+        report["additional_action_required"] = not report["review_resolved"]
+    except Exception as exc:
+        report["operation_status"] = "error"
+        report["error"] = str(exc)
+        report["final_source_path"] = row["path"] if source.exists() else "Source path unavailable"
+        report["original_preserved"] = source.is_file() and content_hash(source.read_text(encoding="utf-8-sig")) == row["canonical_content_sha256"]
+        outstanding = queue(root)
+        report["outstanding_review_count"] = len(outstanding)
+        report["review_resolved"] = identifier not in {item["key"] for item in outstanding}
+        report["additional_action_required"] = True
+        report["operations"].append({"operation": action, "status": "failed", "detail": str(exc)})
+    report["completed_at"] = timestamp()
+    record_event(root, row, "operation_report", report=report)
+    return report
 
 def main():
     parser = argparse.ArgumentParser()
@@ -202,7 +349,22 @@ def main():
     root = args.vault.resolve()
     os.environ["ARIADNE_VAULT_ROOT"] = str(root)
     if args.command == "history":
-        print(json.dumps(history(root), ensure_ascii=True))
+        entries = []
+        for event in history(root):
+            report = event.get("report")
+            if isinstance(report, dict):
+                entries.append({"at": event.get("at"), "event_id": event.get("event_id"),
+                                "action": report.get("action"), "title": report.get("title"),
+                                "source_path": report.get("source_path"),
+                                "review_reason": report.get("review_reason"),
+                                "operation_status": report.get("operation_status"),
+                                "review_resolved": report.get("review_resolved"),
+                                "outstanding_review_count": report.get("outstanding_review_count"),
+                                "operations": report.get("operations"), "final_source_path": report.get("final_source_path"),
+                                "retrieval": report.get("retrieval"), "error": report.get("error")})
+            elif event.get("action") not in {"publication_started", "retry_result"}:
+                entries.append({k: event.get(k) for k in ("event_id", "at", "action", "source_path", "destination", "status", "reason") if k in event})
+        print(json.dumps(entries, ensure_ascii=True))
     elif args.command == "list":
         rows = queue(root)
         result = []
@@ -213,7 +375,7 @@ def main():
                 header = handle.read(4096)
             match = re.search(r'^title:\s*(.+)$', header, re.M)
             title = match.group(1).strip().strip('"') if match else path.stem
-            result.append({k: row.get(k) for k in ("key", "path", "reason", "outcome_status") } | {"title": title})
+            result.append({k: row.get(k) for k in ("key", "path", "reason", "outcome_status")} | {"title": title})
         print(json.dumps(result, ensure_ascii=True))
     elif args.command == "detail":
         row = next((r for r in queue(root) if r["key"] == args.key), None)
@@ -221,8 +383,8 @@ def main():
             raise ValueError("Record is no longer outstanding.")
         print(json.dumps(detail(root, row), ensure_ascii=True))
     else:
-        resolve(root, args.key, args.action)
-        print(json.dumps({"ok": True}))
+        result = resolve(root, args.key, args.action)
+        print(json.dumps({"ok": result.get("operation_status") != "error", "report": result}, ensure_ascii=True))
 
 
 if __name__ == "__main__":
