@@ -123,6 +123,32 @@ class ReviewTests(unittest.TestCase):
         build_index.assert_not_called()
         self.assertEqual(review.queue(self.root), [])
 
+    def test_retrieval_verification_checks_exact_indexed_chunks(self):
+        (self.root / "00_System").mkdir()
+        processed = "Processed/source.md"
+        active = {"document_id": "url:example", "content_sha256": self.row["canonical_content_sha256"],
+                  "retrieval_status": "active", "processed_path": processed}
+        from run_rebuild import atomic_json
+        atomic_json(self.root / "00_System/library.json", [active])
+        expected = [
+            {"path": processed, "chunk_id": "one", "content_hash": "h1", "heading": "First"},
+            {"path": processed, "chunk_id": "two", "content_hash": "h2", "heading": "Second"},
+        ]
+        def indexed(chunk):
+            return {**chunk, "document_id": "url:example",
+                    "document_content_hash": self.row["canonical_content_sha256"], "embedding": [0.1, 0.2]}
+        with patch("ariadne_mcp.chunk_records", return_value=expected), \
+             patch("ariadne_embeddings.load_index", return_value={"model": "nomic-embed-text",
+                  "entries": {"one": indexed(expected[0]), "two": indexed(expected[1])}}):
+            result = review.retrieval_verification(self.root, "url:example", self.row["canonical_content_sha256"])
+        self.assertTrue(result["verified"])
+        self.assertEqual(result["indexed_chunks"], 2)
+        with patch("ariadne_mcp.chunk_records", return_value=expected), \
+             patch("ariadne_embeddings.load_index", return_value={"model": "nomic-embed-text",
+                  "entries": {"one": indexed(expected[0])}}):
+            incomplete = review.retrieval_verification(self.root, "url:example", self.row["canonical_content_sha256"])
+        self.assertFalse(incomplete["verified"])
+
     def test_refusal_and_description_are_distinct(self):
         self.assertEqual(validate_semantics({"summary": "I'm sorry, I cannot provide a summary of this source."}),
                          "policy_refusal_or_non_enrichment")
