@@ -190,6 +190,30 @@ class DiscardTests(unittest.TestCase):
             self.assertEqual(second["outstanding_review_count"], 0)
             self.assertFalse(load_index(self.root)["entries"])
 
+    def test_rollback_snapshot_screening_preserves_unrelated_indexes(self):
+        snapshot = self.root / "Archive/IntegrationRollback/old/00_System/Data/embedding-index.json"
+        write(snapshot, {"entries": {"other": {"document_id": "source:other", "document_content_hash": self.other_digest}}})
+        target = self.root / "Archive/IntegrationRollback/new/00_System/Data/embedding-index.json"
+        write(target, {"entries": {"target": {"document_id": "source:target", "document_content_hash": self.digest},
+                                    "other": {"document_id": "source:other", "document_content_hash": self.other_digest}}})
+        original_read = discard._read_artifact
+        def read_checked(path):
+            self.assertNotEqual(path, snapshot, "An unrelated embedding snapshot was decoded")
+            return original_read(path)
+        with patch.object(discard, "_read_artifact", side_effect=read_checked):
+            result = review.resolve(self.root, self.key, "discard", confirmed=True)
+        self.assertEqual(result["operation_status"], "complete", result.get("error"))
+        self.assertEqual(set(json.loads(snapshot.read_text())["entries"]), {"other"})
+        self.assertEqual(set(json.loads(target.read_text())["entries"]), {"other"})
+
+    def test_reference_screen_handles_escaped_paths_and_chunk_boundaries(self):
+        path = self.root / "screen.json"
+        term = "Failed/ตัวอย่าง.md"
+        encoded = json.dumps(term, ensure_ascii=True)[1:-1].replace("/", "\\/").encode()
+        path.write_bytes(b"x" * (4 * 1024 * 1024 - 3) + encoded)
+        self.assertTrue(discard._contains_reference(path, {term}))
+        self.assertFalse(discard._contains_reference(path, {"unrelated"}))
+
 
 if __name__ == "__main__":
     unittest.main()

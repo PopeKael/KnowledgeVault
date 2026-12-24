@@ -98,6 +98,27 @@ def _generated_markdown(root):
     yield from (p for p in (root / "Reports").glob("Failed-Ingestion-Audit-*.md") if p.is_file() and not p.is_symlink())
 
 
+def _contains_reference(path, terms):
+    """Screen large rollback indexes without loading their vectors into memory."""
+    needles = set()
+    for term in terms:
+        for spelling in (term, term.replace("/", "\\")):
+            for ascii_only in (False, True):
+                encoded = json.dumps(spelling, ensure_ascii=ascii_only)[1:-1]
+                needles.add(encoded.encode("utf-8"))
+                needles.add(encoded.replace("/", "\\/").encode("utf-8"))
+    needles.discard(b"")
+    overlap = max(map(len, needles), default=1) - 1
+    tail = b""
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(4 * 1024 * 1024), b""):
+            data = tail + chunk
+            if any(needle in data for needle in needles):
+                return True
+            tail = data[-overlap:] if overlap else b""
+    return False
+
+
 def _clean_report_lines(path, terms):
     text = path.read_text(encoding="utf-8-sig")
     return "".join(line for line in text.splitlines(keepends=True) if not any(term in line for term in terms))
@@ -272,6 +293,7 @@ def discard(root, row, *, confirmed=False):
             raise ValueError("The selected source is outside managed source folders.")
         if not previous and (not source.is_file() or content_hash(source.read_text(encoding="utf-8-sig")) != digest):
             raise ValueError("The selected source is missing or changed. Nothing was discarded.")
+        print("Discard: checking the live catalogue and embedding index.", flush=True)
         library = _read_artifact(root / "00_System/library.json") if (root / "00_System/library.json").is_file() else []
         if any(r.get("content_sha256") == digest and r.get("document_id") != sid for r in library):
             raise ValueError("This revision is shared by another catalogue document. Discard was stopped.")
@@ -292,7 +314,11 @@ def discard(root, row, *, confirmed=False):
         if previous:
             paths.update(previous.get("pending_paths", []))
         revisions, identities = {}, {}
-        for path in _artifacts(root):
+        all_artifacts = list(_artifacts(root))
+        snapshots = [p for p in all_artifacts if p.name == "embedding-index.json"]
+        artifacts = [p for p in all_artifacts if p.name != "embedding-index.json"]
+        print("Discard: checking generated records and historical snapshots.", flush=True)
+        for path in artifacts:
             try:
                 value = _read_artifact(path)
                 _collect_paths(value, digest, paths)
@@ -300,6 +326,18 @@ def discard(root, row, *, confirmed=False):
             except (ValueError, UnicodeError, OSError) as exc:
                 raise RuntimeError("Cannot inspect generated store before discard: " + str(path.relative_to(root))) from exc
             del value
+        # Most rollback indexes have no records for this revision. Screen their
+        # serialized identities first to avoid decoding millions of vectors.
+        terms = {digest, sid, *paths}
+        for number, path in enumerate(snapshots, 1):
+            if number == 1 or number % 5 == 0 or number == len(snapshots):
+                print(f"Discard: checking embedding snapshots {number}/{len(snapshots)}.", flush=True)
+            if _contains_reference(path, terms):
+                value = _read_artifact(path)
+                _collect_paths(value, digest, paths)
+                _path_revisions(value, revisions, identities)
+                artifacts.append(path)
+                del value
         if any(revisions.get(path, set()) - {digest} for path in paths):
             raise ValueError("A source path is shared by different revisions. Discard was stopped to protect the other revision.")
         if identities.get(digest, set()) - {sid}:
@@ -321,7 +359,7 @@ def discard(root, row, *, confirmed=False):
                 segments.extend(p for p in header.parent.rglob("*") if p.is_file() and not p.is_symlink())
         if not previous:
             affected = set()
-            for path in _artifacts(root):
+            for path in artifacts:
                 value = _read_artifact(path)
                 if _scrub_artifact(path, value, digest, paths, raw_hashes) != value:
                     affected.add(path.relative_to(root).as_posix())
@@ -340,13 +378,6 @@ def discard(root, row, *, confirmed=False):
                         affected.add(path.relative_to(root).as_posix())
             _check_git_history(root, paths, affected, digest, sid)
         del index
-        # Segment checkpoints contain raw model output and are keyed by source ID.
-        segments = []
-        data = root / "00_System/Data/vault-v2"
-        for header in data.rglob("segments/*/manifest.json"):
-            value = _read_artifact(header)
-            if value.get("content_hash") == digest:
-                segments.extend(p for p in header.parent.rglob("*") if p.is_file() and not p.is_symlink())
         # Persist the block before changing any store. Keep only recovery metadata until complete.
         if not previous:
             previous = {"state": "pending", "source_id_hash": identity_hash, "content_sha256": digest, "review_key": row["key"] if "key" in row else hashlib.sha256((sid + "\n" + digest).encode()).hexdigest(),
@@ -369,17 +400,20 @@ def discard(root, row, *, confirmed=False):
         del index
         print("Discard: removing generated records and checkpoint content.", flush=True)
         updated_files = 0
-        for path in _artifacts(root):
+        removed_paths = set()
+        for path in artifacts:
             value = _read_artifact(path)
             cleaned = _scrub_artifact(path, value, digest, paths, raw_hashes)
             if cleaned is _DROP:
                 path.unlink(missing_ok=True)
+                removed_paths.add(path)
                 updated_files += 1
             elif cleaned != value:
                 atomic_bytes(path, _encode_artifact(path, cleaned))
                 updated_files += 1
         for path in set(segments):
             _inside(root, path).unlink(missing_ok=True)
+            removed_paths.add(path)
         for path in _generated_markdown(root):
             original = path.read_text(encoding="utf-8-sig")
             cleaned = _clean_report_lines(path, report_terms)
@@ -426,7 +460,9 @@ def discard(root, row, *, confirmed=False):
         catalogue_remaining = any(r.get("document_id") == sid and r.get("content_sha256") == digest for r in active)
         if remaining or index_remaining or catalogue_remaining:
             raise RuntimeError("Discard verification failed. Cleanup remains pending and the revision stays blocked.")
-        for path in _artifacts(root):
+        for path in artifacts:
+            if path in removed_paths:
+                continue
             value = _read_artifact(path)
             if _scrub_artifact(path, value, digest, paths, raw_hashes) != value:
                 raise RuntimeError("A generated reference remains in " + str(path.relative_to(root)) + ". Cleanup remains pending.")
