@@ -195,10 +195,12 @@ def cosine(left: list[float], right: list[float]) -> float:
 def build_index(root: Path, chunks: list[dict[str, Any]], rebuild: bool = False,
                 embed: Callable[[str, str], list[float]] | None = None, model: str = DEFAULT_MODEL,
                 checkpoint_batches: bool = False, boundary: Callable[[], None] | None = None,
-                allow_calibration: bool = False) -> dict[str, Any]:
+                allow_calibration: bool = False, preserve_existing: bool = False) -> dict[str, Any]:
     """Build a new complete state in memory, then commit it once atomically."""
     started = time.monotonic()
     old = None if rebuild else load_index(root)
+    if preserve_existing and (rebuild or not old or old.get("model") != model):
+        raise RuntimeError("Additive publication requires a compatible existing index.")
     index_read_done = time.monotonic()
     if not rebuild and old is None and index_path(root).exists():
         raise RuntimeError("Incremental embedding update not published: previous index could not be read or is incompatible; previous index unchanged.")
@@ -211,7 +213,9 @@ def build_index(root: Path, chunks: list[dict[str, Any]], rebuild: bool = False,
                 for entry in old_entries.values() if isinstance(entry.get("embedding"), list)}
     custom_embed = embed
     stats = {"indexed": 0, "skipped": 0, "failed": 0, "removed": 0, "documents": len({c['path'] for c in chunks})}
-    wanted: set[str] = set()
+    wanted: set[str] = set(old_entries) if preserve_existing else set()
+    if preserve_existing:
+        next_index["entries"].update(old_entries)
     pending: list[tuple[str, dict[str, Any]]] = []
     for chunk in chunks:
         key = embedding_key(chunk["path"], chunk["heading"], chunk["chunk_id"], chunk["content_hash"], model)

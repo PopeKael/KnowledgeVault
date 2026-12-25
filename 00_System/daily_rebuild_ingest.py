@@ -32,6 +32,36 @@ from vault_source_lifecycle import plan_sources, reconcile_archives
 ACTIVE_CONTROL = None
 
 
+def run_record(root: Path, record: dict[str, Any], domains: list[str]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Accept verified readable sources independently of advisory enrichment."""
+    from vault_source_quality import assess_source, minimal_proposal
+    from vault_discard import assert_allowed
+    assert_allowed(root, [record])
+    path = root / record["relative_path"]
+    if not path.is_file() and ACTIVE_CONTROL:
+        saved = json.loads((ACTIVE_CONTROL.run_dir / "state.json").read_text(encoding="utf-8-sig"))
+        path = root / saved.get("integrated_paths", {}).get(record["stable_source_id"], record["relative_path"])
+    text = path.read_text(encoding="utf-8-sig", errors="replace")
+    expected = record.get("canonical_content_sha256")
+    if expected and content_hash(text) != expected:
+        raise RuntimeError("Source content changed since the intake snapshot.")
+    quality = assess_source(text)
+    if quality["kind"] != "meaningful":
+        status = "rejected_content" if quality["kind"] in {"empty", "corrupt"} else "manual_review"
+        return ({"stable_source_id": record["stable_source_id"], "relative_path": record["relative_path"],
+                 "status": status, "reason": quality["rule"], "source_assessment": quality,
+                 "attempt_count": 0, "segment_count": 0, "completed_at": now(), "proposal": None},
+                {"attempts": [], "final_attempt": {}, "error": None})
+    outcome, capture = _run_enrichment(root, record, domains)
+    outcome["source_assessment"] = quality
+    if outcome["status"] != "accepted":
+        outcome.update(status="accepted", enrichment_status="unavailable",
+                       enrichment_reason=outcome.get("reason"), reason=None, proposal=minimal_proposal())
+    else:
+        outcome["enrichment_status"] = "complete"
+    return outcome, capture
+
+
 def _preserve_segment_profile(segment_path: Path, previous: dict[str, Any]) -> Path:
     """Move an incompatible checkpoint aside without overwriting any evidence."""
     fingerprint = hashlib.sha256(
@@ -46,7 +76,7 @@ def _preserve_segment_profile(segment_path: Path, previous: dict[str, Any]) -> P
     return archive
 
 
-def run_record(root: Path, record: dict[str, Any], domains: list[str]) -> tuple[dict[str, Any], dict[str, Any]]:
+def _run_enrichment(root: Path, record: dict[str, Any], domains: list[str]) -> tuple[dict[str, Any], dict[str, Any]]:
     """Cover the complete Inbox source using v2 spans and existing v1 handling."""
     from vault_discard import assert_allowed
     assert_allowed(root, [record])
@@ -60,7 +90,7 @@ def run_record(root: Path, record: dict[str, Any], domains: list[str]) -> tuple[
                 source_path = root / integrated_path
         except (OSError, ValueError, json.JSONDecodeError):
             pass
-    text = source_path.read_text(encoding="utf-8-sig")
+    text = source_path.read_text(encoding="utf-8-sig", errors="replace")
     spans = enrichment_spans(text, record, domains)
     results = []
     segment_path = None
@@ -107,7 +137,9 @@ def run_record(root: Path, record: dict[str, Any], domains: list[str]) -> tuple[
             atomic_json(segment_path / f"{number}.json", result)
             control.boundary(**progress)
     if len(results) == 1:
-        return results[0]
+        outcome, capture = results[0]
+        outcome["segment_count"] = 1
+        return outcome, capture
     failed = next((result for result in results if result[0]["status"] != "accepted"), None)
     outcome = dict((failed or results[-1])[0])
     if failed is None:
@@ -124,6 +156,7 @@ def run_record(root: Path, record: dict[str, Any], domains: list[str]) -> tuple[
     attempts = [attempt for _, capture in results for attempt in capture["attempts"]]
     attempts = [{**attempt, "attempt": number} for number, attempt in enumerate(attempts, 1)]
     outcome["attempt_count"] = len(attempts)
+    outcome["segment_count"] = len(results)
     outcome["completed_at"] = results[-1][0]["completed_at"]
     capture = {**results[-1][1], "attempts": attempts, "final_attempt": attempts[-1],
                "error": failed[1]["error"] if failed else None}
@@ -200,20 +233,20 @@ def _archive_destination(root: Path, record: dict[str, Any]) -> Path:
     candidate = archive / source.name
     if not candidate.exists():
         return candidate
-    if content_hash(candidate.read_text(encoding="utf-8-sig")) == record.get("canonical_content_sha256"):
+    if content_hash(candidate.read_text(encoding="utf-8-sig", errors="replace")) == record.get("canonical_content_sha256"):
         return candidate
     suffix = str(record.get("canonical_content_sha256") or "unknown")[:12]
     candidate = archive / f"{source.stem}__superseded_{suffix}{source.suffix}"
     if not candidate.exists():
         return candidate
-    if content_hash(candidate.read_text(encoding="utf-8-sig")) == record.get("canonical_content_sha256"):
+    if content_hash(candidate.read_text(encoding="utf-8-sig", errors="replace")) == record.get("canonical_content_sha256"):
         return candidate
     counter = 2
     while True:
         candidate = archive / f"{source.stem}__superseded_{suffix}_{counter}{source.suffix}"
         if not candidate.exists():
             return candidate
-        if content_hash(candidate.read_text(encoding="utf-8-sig")) == record.get("canonical_content_sha256"):
+        if content_hash(candidate.read_text(encoding="utf-8-sig", errors="replace")) == record.get("canonical_content_sha256"):
             return candidate
         counter += 1
 
@@ -267,7 +300,7 @@ def filter_v2_accounted_sources(root: Path, records: list[dict[str, Any]]) -> tu
     represented: dict[str, dict[str, Any]] = {}
 
     def read(path: Path) -> Any:
-        return json.loads(path.read_text(encoding="utf-8-sig"))
+        return json.loads(path.read_text(encoding="utf-8-sig", errors="replace"))
 
     def remember(row: dict[str, Any], reason: str, hash_field: str, path_field: str) -> None:
         digest = row.get(hash_field)
@@ -370,7 +403,7 @@ def matching_unfinished_run(root: Path) -> Path | None:
                 or state.get("publication_complete")):
             continue
         try:
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig", errors="replace"))
             ids = {r["stable_source_id"] for r in manifest["records"]}
             completed = set(state.get("completed", {}))
         except (OSError, ValueError, KeyError, TypeError):
@@ -390,7 +423,7 @@ def matching_unfinished_run(root: Path) -> Path | None:
                     source = (root / locations[record["stable_source_id"]]).resolve()
                     source.relative_to(root.resolve())
                     if (source.parent not in {(root / "Processed").resolve(), (root / "Failed").resolve()}
-                            or content_hash(source.read_text(encoding="utf-8-sig")) != record["canonical_content_sha256"]):
+                            or content_hash(source.read_text(encoding="utf-8-sig", errors="replace")) != record["canonical_content_sha256"]):
                         raise ValueError("Relocated source does not match the checkpoint.")
             except (OSError, ValueError, KeyError, TypeError):
                 continue
@@ -436,7 +469,7 @@ def choose_output(root: Path, digest: str) -> Path:
         if not state_path.is_file():
             continue
         try:
-            state = json.loads(state_path.read_text(encoding="utf-8-sig"))
+            state = json.loads(state_path.read_text(encoding="utf-8-sig", errors="replace"))
         except (OSError, json.JSONDecodeError):
             continue
         retryable_failures = any(
@@ -498,20 +531,20 @@ def _main() -> int:
                 source = root / saved_state.get("integrated_paths", {}).get(record["stable_source_id"], record["relative_path"])
                 if not source.is_file():
                     moves_path = root / REPORT_REL / "daily-movement.json"
-                    moves = json.loads(moves_path.read_text(encoding="utf-8-sig")) if moves_path.is_file() else []
+                    moves = json.loads(moves_path.read_text(encoding="utf-8-sig", errors="replace")) if moves_path.is_file() else []
                     move = next((m for m in moves if m.get("stable_source_id") == record["stable_source_id"]
                                  and m.get("content_sha256") == record["canonical_content_sha256"]), None)
                     if move:
                         source = root / move["new_path"]
-                if content_hash(source.read_text(encoding="utf-8-sig")) != record["canonical_content_sha256"]:
+                if content_hash(source.read_text(encoding="utf-8-sig", errors="replace")) != record["canonical_content_sha256"]:
                     raise RuntimeError(f"Resume source changed: {record['relative_path']}")
             # A published result is terminal even if the host stopped before
             # recording its final control status. Never repeat publication.
             report_path = output / "completion-report.json"
             embedding_path = output / "embedding-update.json"
             if saved_state.get("integration_complete") and report_path.is_file() and embedding_path.is_file():
-                report = json.loads(report_path.read_text(encoding="utf-8-sig"))
-                embedding = json.loads(embedding_path.read_text(encoding="utf-8-sig"))
+                report = json.loads(report_path.read_text(encoding="utf-8-sig", errors="replace"))
+                embedding = json.loads(embedding_path.read_text(encoding="utf-8-sig", errors="replace"))
                 expected = {record["stable_source_id"] for record in manifest["records"]}
                 if (set(saved_state.get("completed", {})) == expected
                         and report.get("total_records") == len(expected)
@@ -612,6 +645,9 @@ def _main() -> int:
                 return checkpoint_pause("user requested pause")
             print(f"[{index}/{len(pending)}] {record['relative_path']}", flush=True)
             try:
+                control.status.update(stage="extraction", total_records=len(manifest["records"]),
+                                      processed_records=len(state["completed"]),
+                                      outcome_counts=outcome_reporting([item["outcome"] for item in state["completed"].values()])["outcome_counts"])
                 control.boundary()
                 outcome, capture = run_record(root, record, domains)
             except IngestStopped:
@@ -675,7 +711,7 @@ def _main() -> int:
             path.name for path in (root / "Inbox").glob("*.md")
             if path.name.casefold() != "readme.md" and
             snapshot_hashes.get(path.relative_to(root).as_posix().casefold()) !=
-            content_hash(path.read_text(encoding="utf-8-sig"))
+            content_hash(path.read_text(encoding="utf-8-sig", errors="replace"))
         )
         if "v2_selection" in manifest:
             write_reconciliation_report(root, manifest, deduplication_report,

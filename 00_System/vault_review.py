@@ -16,7 +16,7 @@ from vault_rebuild import content_hash
 from run_rebuild import atomic_json
 
 HISTORY = Path("00_System/Data/vault-v2/review-decisions")
-TERMINAL = {"retain", "archive", "retry", "discard"}
+TERMINAL = {"retain", "archive", "retry", "discard", "quarantine"}
 
 
 def timestamp():
@@ -32,7 +32,7 @@ def source_file(root, row):
     path.relative_to(root.resolve())
     if path.relative_to(root.resolve()).parts[0] not in {"Failed", "Processed", "Inbox"}:
         raise ValueError("Source is outside the managed source folders.")
-    if not path.is_file() or content_hash(path.read_text(encoding="utf-8-sig")) != row["canonical_content_sha256"]:
+    if not path.is_file() or content_hash(path.read_text(encoding="utf-8-sig", errors="replace")) != row["canonical_content_sha256"]:
         raise ValueError("Source is missing or changed. Inspect its provenance before resolving.")
     return path
 
@@ -89,7 +89,7 @@ def detail(root, row):
                     "evidence_summary": "A durable discard block exists."},
                     evidence={"retrieval_status": "Cleanup pending"})
     path = source_file(root, row)
-    text = path.read_text(encoding="utf-8-sig")
+    text = path.read_text(encoding="utf-8-sig", errors="replace")
     record, outcome, capture = source_record(root, row)
     import re
     match = re.search(r'^title:\s*(.+)$', text[:4096], re.M)
@@ -105,7 +105,8 @@ def detail(root, row):
     attempt = capture.get("final_attempt") or {}
     final_content = str(attempt.get("message_content") or "")
     source_body = re.sub(r"\A---\s*\n.*?\n---\s*\n", "", text, count=1, flags=re.S)
-    active = next((item for item in read_json(root / "00_System/library.json", [])
+    catalogue = read_json(root / "00_System/library.json", [])
+    active = next((item for item in catalogue
                    if item.get("document_id") == row["stable_source_id"]
                    and item.get("content_sha256") == row["canonical_content_sha256"]), None)
     attempts = capture.get("attempts") or []
@@ -124,49 +125,36 @@ def detail(root, row):
         created = created_match.group(1).strip().strip('"') if created_match else None
     layer = "validation" if reason in {"invalid_entities", "invalid_people", "invalid_domain_proposal"} else \
             "extraction" if reason in {"policy_refusal_or_non_enrichment", "empty_model_response", "invalid_json_in_model_response", "model_output_truncated"} else "pipeline classification"
+    from vault_source_quality import assess_source
+    quality = assess_source(text)
+    kind = quality["kind"]
+    recommended = "retain" if kind == "meaningful" else "quarantine" if kind in {"empty", "corrupt"} else None
+    explanation = {
+        "source_context_mismatch": "An enrichment summary matched a keyword rule for missing conversation context. The rule did not establish a source defect.",
+        "policy_refusal_or_non_enrichment": "The generated summary matched a refusal check. The source may itself describe a refusal.",
+        "summary_too_short": "The generated summary was shorter than the enrichment quality threshold.",
+        "invalid_domain_proposal": "The model proposed a domain outside the allowed list.",
+        "invalid_json_in_model_response": "The model response could not be parsed as the required JSON.",
+    }.get(reason, "The recorded enrichment or validation stage did not produce an accepted proposal.")
     assessment = {
-        "problem": explanation,
-        "layer": layer,
-        "source_available": True,
-        "source_note": "The original source is present and its content hash matches the queued revision. This confirms preservation, not that the content is useful.",
-        "recommendation": "Inspect the source and captured output before deciding.",
-        "recommendation_reason": "The recorded reason alone does not establish whether the source is useful or the extraction is correct.",
-        "alternative": "If the source is useful but enrichment remains unreliable, retain and index the source without AI enrichment.",
-        "uncertainty": "Semantic judgement has not been performed by this deterministic assessment. Treat its interpretation as uncertain.",
+        "problem": explanation, "layer": "enrichment validation", "rule": reason,
+        "source_kind": kind, "source_note": quality["evidence"],
+        "recommended_action": recommended,
+        "recommendation": "Retain and index the original without AI enrichment." if recommended == "retain" else
+                          "Quarantine a preserved copy outside retrieval." if recommended == "quarantine" else
+                          "Inspect the original and choose a disposition.",
+        "confidence": "High" if recommended == "quarantine" else "Supported" if recommended == "retain" else "Uncertain",
+        "recommendation_reason": ("The source hash matches and readable text is present. Enrichment failure does not invalidate the source."
+                                 if recommended == "retain" else quality["evidence"]),
+        "evidence_summary": "Recorded reason: " + str(reason) + ". Source check: " + quality["rule"] + ".",
+        "alternative": "Inspect the original or defer the decision.",
+        "uncertainty": "The source check establishes readability, not factual accuracy or topic quality.",
     }
-    if reason == "policy_refusal_or_non_enrichment":
-        if final_content:
-            refusal_terms = ("i cannot", "i can't", "cannot help", "unable to", "i’m sorry", "i'm sorry")
-            output_refusal = any(term in final_content.casefold() for term in refusal_terms)
-            source_refusal = any(term in source_body.casefold() for term in refusal_terms)
-            assessment["evidence_summary"] = (
-                "Captured extraction contains refusal-like wording; matching wording " +
-                ("also appears" if source_refusal else "was not found") + " in the source text."
-            ) if output_refusal else "Captured extraction is available, but the refusal detector's exact matched phrase is not recorded."
-            if output_refusal and source_refusal:
-                assessment["recommendation"] = "Inspect the surrounding source. If it is useful as a record, retain and index it without AI enrichment."
-                assessment["recommendation_reason"] = "The refusal-like wording occurs in both the extraction and original source, so this check cannot show that the model refused the task instead of describing source content."
-                assessment["alternative"] = "Retry extraction if the surrounding source shows the model failed to produce a useful summary."
-                assessment["uncertainty"] = "Text matching cannot determine whether the extraction faithfully describes historical refusal content or is itself a refusal."
-            else:
-                assessment["recommendation"] = "Retry extraction for a fresh, validated summary." if output_refusal else "Inspect the source and captured output; the recorded refusal match cannot be independently reproduced."
-                assessment["recommendation_reason"] = "The extraction output is available and the source remains preserved; retry is scoped to this document and does not replace the source unless validation succeeds."
-                assessment["uncertainty"] = "Text matching cannot determine whether refusal wording is a direct refusal or a faithful description of historical source content."
-        else:
-            assessment["evidence_summary"] = "No captured final extraction text is available for contextual comparison."
-            assessment["uncertainty"] = "The historical capture does not include final extraction text, so the refusal classification cannot be checked against the source."
-    elif reason == "invalid_entities":
-        assessment["evidence_summary"] = "The recorded category indicates entity validation failed. Specific invalid entities are " + ("not recorded." if not capture.get("error") else "shown in the diagnostic evidence.")
-        assessment["recommendation"] = "Retry extraction for this document."
-        assessment["recommendation_reason"] = "Entity validation failures can be recoverable through a fresh extraction. The retry path keeps the review open unless validation and publication verification succeed."
-        assessment["alternative"] = "If retry still fails and the source is useful, retain and index it without AI enrichment."
-        assessment["uncertainty"] = "Specific validation details were not recorded and are unavailable." if not capture.get("error") else "The recorded validation details should be checked before retry."
-    body = source_body.strip()
-    if reason == "summary_too_short" and len(body) < 40:
-        assessment["recommendation"] = "Consider Discard document if the source contains no useful knowledge."
-        assessment["recommendation_reason"] = "The source body is very short and the summary failed the length check. Inspect the source before deciding."
-        assessment["alternative"] = "Retain and index the source if the short text is useful."
-        assessment["uncertainty"] = "Length alone does not establish that the source has no value."
+    if any(item.get("document_id") == row["stable_source_id"] and
+           item.get("content_sha256") != row["canonical_content_sha256"] for item in catalogue):
+        assessment.update(recommended_action="defer", confidence="Uncertain",
+                          recommendation="Defer while the conflicting active revision is inspected.",
+                          recommendation_reason="The same source identity already has a different active content hash.")
     return dict(row, title=title, date=created, ingestion_at=outcome.get("completed_at"), source=text, explanation=explanation,
                 processing_status=outcome.get("status", row.get("outcome_status", "historical status unavailable")),
                 evidence=evidence,
@@ -176,12 +164,12 @@ def detail(root, row):
 def copy_preserved(source, dest, expected):
     dest.parent.mkdir(parents=True, exist_ok=True)
     if dest.exists():
-        if content_hash(dest.read_text(encoding="utf-8-sig")) != expected:
+        if content_hash(dest.read_text(encoding="utf-8-sig", errors="replace")) != expected:
             raise ValueError("Destination collision; source was preserved.")
         return
     with dest.open("xb") as out, source.open("rb") as inp:
         shutil.copyfileobj(inp, out)
-    if content_hash(dest.read_text(encoding="utf-8-sig")) != expected:
+    if content_hash(dest.read_text(encoding="utf-8-sig", errors="replace")) != expected:
         raise ValueError("Copied source failed integrity verification.")
 
 
@@ -218,7 +206,7 @@ def publish(root, row, proposal, mode):
                 raise RuntimeError("The active catalogue record has no verified source path.")
             published_source = (root / destination).resolve()
             published_source.relative_to(root.resolve())
-            if not published_source.is_file() or content_hash(published_source.read_text(encoding="utf-8-sig")) != row["canonical_content_sha256"]:
+            if not published_source.is_file() or content_hash(published_source.read_text(encoding="utf-8-sig", errors="replace")) != row["canonical_content_sha256"]:
                 raise RuntimeError("The active catalogue source file is missing or has changed.")
             record_event(root, row, mode, destination=destination,
                          index_report={"already_published": True}, retrieval=verified)
@@ -232,7 +220,7 @@ def publish(root, row, proposal, mode):
             raise ValueError("A compatible existing index is required for incremental publication.")
         del old_index
         dest = root / "Processed" / source.name
-        if dest.exists() and content_hash(dest.read_text(encoding="utf-8-sig")) != row["canonical_content_sha256"]:
+        if dest.exists() and content_hash(dest.read_text(encoding="utf-8-sig", errors="replace")) != row["canonical_content_sha256"]:
             dest = dest.with_name(dest.stem + "--" + key(row)[:12] + dest.suffix)
         relative = dest.relative_to(root).as_posix()
         record_event(root, row, "publication_started", mode=mode, destination=relative)
@@ -244,8 +232,11 @@ def publish(root, row, proposal, mode):
             if item["document_id"] == sid:
                 item["review_disposition"] = mode
                 item["retrieval_metadata"]["pipeline"] = "human-review-" + mode
-        chunks = chunk_records(updated, strict=True)
-        report = build_index(root, chunks, rebuild=False, allow_calibration=False)
+        additions = [item for item in updated if item["document_id"] == sid]
+        chunks = chunk_records(additions, strict=True)
+        from vault_review_index import admitted_review_index
+        with admitted_review_index():
+            report = build_index(root, chunks, preserve_existing=True, allow_calibration=False)
         if report.get("failed", 0) or report.get("failure_count", 0):
             raise RuntimeError("Incremental embedding failed. Source remains preserved and review stays open.")
         atomic_json(library_path, updated)
@@ -351,7 +342,7 @@ def resolve(root, identifier, action, *, confirmed=False):
                 require_outstanding(root, row)
                 dest = root / "Archive/Review" / (key(row)[:12] + "--" + source.name)
                 copy_preserved(source, dest, row["canonical_content_sha256"])
-                if content_hash(dest.read_text(encoding="utf-8-sig")) != row["canonical_content_sha256"]:
+                if content_hash(dest.read_text(encoding="utf-8-sig", errors="replace")) != row["canonical_content_sha256"]:
                     raise RuntimeError("Archived copy failed integrity verification.")
                 active_library = read_json(root / "00_System/library.json", [])
                 if any(item.get("document_id") == row["stable_source_id"] and
@@ -360,13 +351,30 @@ def resolve(root, identifier, action, *, confirmed=False):
                     raise RuntimeError("An active catalogue entry still references this source; archive was not resolved.")
                 record_event(root, row, "archive", destination=dest.relative_to(root).as_posix())
             report["final_source_path"] = dest.relative_to(root).as_posix()
-            report["original_preserved"] = content_hash(source.read_text(encoding="utf-8-sig")) == row["canonical_content_sha256"]
+            report["original_preserved"] = content_hash(source.read_text(encoding="utf-8-sig", errors="replace")) == row["canonical_content_sha256"]
             report["operations"].extend([
                 {"operation": "Copy source to review archive", "status": "verified"},
                 {"operation": "Verify archived and original source hashes", "status": "verified"},
                 {"operation": "Exclude source from active retrieval", "status": "verified"}])
             report["retrieval"] = {"verified": True, "catalogue_active": False,
                                    "detail": "Archived outside active retrieval. No active catalogue entry matched this source revision."}
+        elif action == "quarantine":
+            from vault_source_quality import assess_source
+            from rebuild_lock import ingestion_lock
+            with ingestion_lock(root, operation="review"):
+                require_outstanding(root, row)
+                quality = assess_source(source.read_text(encoding="utf-8-sig", errors="replace"))
+                if quality["kind"] not in {"empty", "corrupt"}:
+                    raise ValueError("The source does not meet a quarantine rule.")
+                if any(r.get("document_id") == row["stable_source_id"] for r in read_json(root / "00_System/library.json", [])):
+                    raise ValueError("An active catalogue identity requires inspection.")
+                dest = root / "Failed/Quarantine" / (key(row)[:12] + "--" + source.name)
+                copy_preserved(source, dest, row["canonical_content_sha256"])
+                record_event(root, row, "quarantine", destination=dest.relative_to(root).as_posix(), rule=quality["rule"])
+            report["final_source_path"] = dest.relative_to(root).as_posix()
+            report["original_preserved"] = True
+            report["retrieval"] = {"verified": True, "catalogue_active": False, "detail": "Preserved in quarantine outside retrieval."}
+            report["operations"].append({"operation": "Verify and quarantine source", "status": "verified", "detail": quality["evidence"]})
         elif action == "retain":
             proposal = {"proposed_domains": [], "summary": "", "entities": [], "people": [],
                         "concepts": [], "links": [], "confidence": 0,
@@ -375,7 +383,7 @@ def resolve(root, identifier, action, *, confirmed=False):
             report["final_extraction_status"] = "retained without AI enrichment"
             report["operations"].append({"operation": "Retain source without AI enrichment", "status": "verified"})
             report["final_source_path"] = published["destination"]
-            report["original_preserved"] = content_hash(source.read_text(encoding="utf-8-sig")) == row["canonical_content_sha256"]
+            report["original_preserved"] = content_hash(source.read_text(encoding="utf-8-sig", errors="replace")) == row["canonical_content_sha256"]
             report["retrieval"] = published["retrieval"]
             report["operations"].append({"operation": "Verify active catalogue and indexed chunks",
                                          "status": "verified" if report["retrieval"]["verified"] else "failed",
@@ -408,7 +416,7 @@ def resolve(root, identifier, action, *, confirmed=False):
         else:
             raise ValueError("Unknown review action.")
         report["original_preserved"] = report["original_preserved"] or (
-            source.is_file() and content_hash(source.read_text(encoding="utf-8-sig")) == row["canonical_content_sha256"])
+            source.is_file() and content_hash(source.read_text(encoding="utf-8-sig", errors="replace")) == row["canonical_content_sha256"])
         outstanding = queue(root)
         report["outstanding_review_count"] = len(outstanding)
         report["review_resolved"] = identifier not in {item["key"] for item in outstanding}
@@ -421,7 +429,7 @@ def resolve(root, identifier, action, *, confirmed=False):
         report["operation_status"] = "error"
         report["error"] = str(exc)
         report["final_source_path"] = row["path"] if source.exists() else "Source path unavailable"
-        report["original_preserved"] = source.is_file() and content_hash(source.read_text(encoding="utf-8-sig")) == row["canonical_content_sha256"]
+        report["original_preserved"] = source.is_file() and content_hash(source.read_text(encoding="utf-8-sig", errors="replace")) == row["canonical_content_sha256"]
         outstanding = queue(root)
         report["outstanding_review_count"] = len(outstanding)
         report["review_resolved"] = identifier not in {item["key"] for item in outstanding}
@@ -434,14 +442,23 @@ def resolve(root, identifier, action, *, confirmed=False):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--vault", type=Path, required=True)
-    parser.add_argument("command", choices=("list", "detail", "resolve", "history"))
+    parser.add_argument("command", choices=("list", "detail", "resolve", "history", "reassess"))
     parser.add_argument("--key")
-    parser.add_argument("--action", choices=("retry", "retain", "archive", "defer", "discard"))
+    parser.add_argument("--action", choices=("retry", "retain", "archive", "defer", "discard", "quarantine"))
+    parser.add_argument("--apply", action="store_true")
     parser.add_argument("--confirm-discard", action="store_true")
     args = parser.parse_args()
     root = args.vault.resolve()
     os.environ["ARIADNE_VAULT_ROOT"] = str(root)
-    if args.command == "history":
+    if args.command == "reassess":
+        from vault_reassessment import reassess
+        result = reassess(root, apply=args.apply)
+        print(json.dumps({"ok": True, "report": {"title": "Outstanding record reassessment",
+              "action": "reassess", "operation_status": "complete", "review_resolved": True,
+              "additional_action_required": bool(result["outstanding"]), "outstanding_review_count": result["outstanding"],
+              "operations": [{"operation": "Reassess outstanding revisions", "status": "verified",
+                              "detail": str(len(result["results"])) + " inspected"}], "results": result}}, ensure_ascii=True))
+    elif args.command == "history":
         entries = []
         for event in history(root):
             report = event.get("report")

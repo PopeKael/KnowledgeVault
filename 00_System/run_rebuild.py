@@ -33,8 +33,7 @@ def classify_outcome(reason: str | None, source_text: str, error: str | None = N
     if error or reason in RETRYABLE_PROCESSING_REASONS:
         return "retryable_processing_failure"
     if reason == "summary_too_short":
-        body = re.sub(r"(?s)^---.*?---\s*", "", source_text).strip()
-        return "rejected_content" if len(body) < 40 else "manual_review"
+        return "manual_review"
     if reason in {"policy_refusal_or_non_enrichment", "generic_filler_summary"}:
         return "manual_review"
     return "manual_review" if reason else "accepted"
@@ -93,7 +92,10 @@ def run_record(root: Path, record: dict[str, Any], domains: list[str], *,
         request = model_request(record, text, domains,
                                 **({"source_limit": len(text)} if source_text is not None else {}))
         started = time.perf_counter()
-        raw, envelope, error = invoke_ollama(request)
+        try:
+            raw, envelope, error = invoke_ollama(request)
+        except RuntimeError as exc:
+            raw, envelope, error = None, None, str(exc)
         latency_ms = round((time.perf_counter() - started) * 1000)
         content, thinking = final_content(envelope)
         attempts.append({"attempt": attempt_number, "request": request, "raw_response": raw,
@@ -111,7 +113,8 @@ def run_record(root: Path, record: dict[str, Any], domains: list[str], *,
                 reason = "invalid_json_in_model_response"
         # A length-truncated response deterministically consumes its token budget;
         # repeating the same request only burns time. Record it once for later review.
-        if reason == "model_output_truncated" or not reason or reason not in RETRYABLE_PROCESSING_REASONS:
+        transient = bool(error and re.search(r"(?i)timeout|timed out|connection reset|HTTP (?:429|502|503|504)", error))
+        if not transient:
             break
     proposal = None
     reason = error

@@ -47,7 +47,8 @@ def current_unresolved(root: Path) -> list[dict[str, Any]]:
         for sid, item in state["completed"].items():
             outcome, record = item["outcome"], item["record"]
             status = outcome["status"]
-            if status == "accepted":
+            if status == "accepted" or (status == "rejected_content" and
+                    outcome.get("source_assessment", {}).get("kind") in {"empty", "corrupt"}):
                 latest.pop(sid, None)
                 continue
             move = moves.get(sid, {})

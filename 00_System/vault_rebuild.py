@@ -27,7 +27,11 @@ def content_hash(text: str) -> str:
 def read_source(path: Path) -> tuple[str | None, str | None]:
     try:
         return path.read_text(encoding="utf-8-sig"), None
-    except (OSError, UnicodeDecodeError) as exc:
+    except UnicodeDecodeError:
+        # Preserve the original bytes on disk and allow intake to quarantine
+        # invalid UTF-8 using a deterministic decoded snapshot.
+        return path.read_text(encoding="utf-8-sig", errors="replace"), None
+    except OSError as exc:
         return None, str(exc)
 
 

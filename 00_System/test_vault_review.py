@@ -2,6 +2,7 @@
 import json
 import tempfile
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import patch
 
@@ -116,6 +117,7 @@ class ReviewTests(unittest.TestCase):
         with patch("integrate_rebuild.build_library", return_value=[active]), \
              patch("ariadne_embeddings.load_index", return_value={"model": "nomic-embed-text", "entries": {}}), \
              patch("ariadne_embeddings.build_index", return_value={"failed": 1}), \
+             patch("vault_review_index.admitted_review_index", return_value=nullcontext()), \
              patch("ariadne_mcp.chunk_records", return_value=[{"path": "Processed/source.md"}]), \
              patch.object(review, "source_record", return_value=(record, {}, {})):
             with self.assertRaisesRegex(RuntimeError, "Incremental embedding failed"):
@@ -172,47 +174,28 @@ class ReviewTests(unittest.TestCase):
     def test_refusal_and_description_are_distinct(self):
         self.assertEqual(validate_semantics({"summary": "I'm sorry, I cannot provide a summary of this source."}),
                          "policy_refusal_or_non_enrichment")
-        self.assertEqual(validate_semantics({"summary": "The assistant says the earlier discussion is unavailable and cannot provide a summary."}),
-                         "source_context_mismatch")
-        self.assertIsNone(validate_semantics({"summary": "The workflow records decisions, test results and the next steps for the project."}))
+        self.assertIsNone(validate_semantics({"summary": "The assistant says the earlier discussion is unavailable and cannot provide a summary."}))
 
-    def test_policy_assessment_exposes_context_limit_without_claiming_semantic_certainty(self):
+    def test_review_recommends_source_retention_with_evidence(self):
         state = {"completed": {"url:example": {
             "record": {"title": "Example"},
             "outcome": {"status": "manual_review", "reason": "policy_refusal_or_non_enrichment"},
             "capture": {"final_attempt": {"message_content": "The earlier assistant said: I cannot provide that."}}
         }}}
         (self.root / "state.json").write_text(json.dumps(state), encoding="utf-8")
-        row = {**self.row, "reason": "policy_refusal_or_non_enrichment"}
-        assessment = review.detail(self.root, row)["assessment"]
-        self.assertTrue(assessment["source_available"])
-        self.assertIn("cannot determine", assessment["uncertainty"])
-        self.assertIn("refusal-like wording", assessment["evidence_summary"])
-        self.assertIn("Retry extraction", assessment["recommendation"])
+        assessment = review.detail(self.root, {**self.row, "reason": "policy_refusal_or_non_enrichment"})["assessment"]
+        self.assertEqual(assessment["recommended_action"], "retain")
+        self.assertEqual(assessment["confidence"], "Supported")
+        self.assertIn("readable", assessment["recommendation_reason"])
 
-    def test_invalid_entity_assessment_recommends_scoped_retry_and_names_missing_evidence(self):
+    def test_validation_reason_does_not_invalidate_readable_source(self):
         state = {"completed": {"url:example": {
             "record": {"title": "Example"}, "outcome": {"status": "manual_review", "reason": "invalid_entities"}, "capture": {}
         }}}
         (self.root / "state.json").write_text(json.dumps(state), encoding="utf-8")
         assessment = review.detail(self.root, {**self.row, "reason": "invalid_entities"})["assessment"]
-        self.assertEqual(assessment["layer"], "validation")
-        self.assertEqual(assessment["recommendation"], "Retry extraction for this document.")
-        self.assertIn("unavailable", assessment["uncertainty"])
-
-    def test_refusal_wording_present_in_source_is_not_assumed_to_be_a_model_refusal(self):
-        content = "---\ntitle: Conversation record\n---\nThe earlier assistant said, I cannot provide that. The conversation continued with useful project notes."
-        self.source.write_text(content, encoding="utf-8")
-        state = {"completed": {"url:example": {
-            "record": {"title": "Conversation record"},
-            "outcome": {"status": "manual_review", "reason": "policy_refusal_or_non_enrichment"},
-            "capture": {"final_attempt": {"message_content": "The source records the earlier response: I cannot provide that."}}
-        }}}
-        (self.root / "state.json").write_text(json.dumps(state), encoding="utf-8")
-        row = {**self.row, "canonical_content_sha256": review.content_hash(content), "reason": "policy_refusal_or_non_enrichment"}
-        assessment = review.detail(self.root, row)["assessment"]
-        self.assertIn("retain and index", assessment["recommendation"])
-        self.assertIn("cannot show", assessment["recommendation_reason"])
+        self.assertEqual(assessment["rule"], "invalid_entities")
+        self.assertEqual(assessment["recommended_action"], "retain")
 
     def test_export_placeholder_is_not_a_request(self):
         request = model_request({"stable_source_id": "test", "title": "Example", "source_type": "markdown"},

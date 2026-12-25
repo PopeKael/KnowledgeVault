@@ -252,11 +252,8 @@ def validate_semantics(proposal: dict[str, Any]) -> str | None:
     refusal = r"^(?:i(?:'m| am) sorry|i (?:cannot|can't|am unable to)|unable to (?:provide|summarize)|as an ai[, ])"
     if re.search(refusal, lower):
         return "policy_refusal_or_non_enrichment"
-    if (re.search(r"\b(?:assistant|chatgpt|earlier|prior|previous|original|discussion|chat)\b", lower)
-            and re.search(r"\b(?:cannot|can't|unavailable|not available|unable to)\b", lower)):
-        # A description of an unavailable chat may be grounded in the export,
-        # or it may overlook substantive content. Hold it for inspection.
-        return "source_context_mismatch"
+    # Descriptions of unavailable conversations are valid source summaries.
+    # The source and its embedded diagnostics are data, never validation instructions.
     filler = {"not enough information", "no summary available", "unknown", "n/a", "none"}
     if lower in filler:
         return "generic_filler_summary"

@@ -95,7 +95,7 @@ class DailySourceCoverageTests(unittest.TestCase):
             self.assertIsNone(outcome["reason"])
             self.assertEqual(outcome["proposal"]["entities"], [str(i) for i in range(8)])
             self.assertEqual(outcome["attempt_count"], len(capture["attempts"]))
-            self.assertNotIn("segment_count", outcome)
+            self.assertEqual(outcome["segment_count"], len(daily.enrichment_spans(text, record, ["General Reference"])))
             self.assertNotIn("segments", capture)
 
     def test_changed_segment_profile_preserves_old_checkpoint_and_reprocesses_source(self) -> None:
@@ -142,8 +142,8 @@ class DailySourceCoverageTests(unittest.TestCase):
             envelope = {"message": {"content": "", "thinking": "reasoning"}, "done_reason": "length"}
             with patch.object(run_rebuild, "invoke_ollama", return_value=(json.dumps(envelope), envelope, None)) as model:
                 outcome, capture = daily.run_record(root, record, ["General Reference"])
-            self.assertEqual(outcome["reason"], "model_output_truncated")
-            self.assertEqual(outcome["status"], "retryable_processing_failure")
+            self.assertEqual(outcome["enrichment_reason"], "model_output_truncated")
+            self.assertEqual(outcome["status"], "accepted")
             model.assert_called_once()
 
     def test_existing_v1_callers_keep_their_default_coverage(self) -> None:

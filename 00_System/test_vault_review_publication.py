@@ -1,5 +1,6 @@
 import tempfile
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import patch
 
@@ -23,7 +24,8 @@ class PublicationTests(unittest.TestCase):
                 with patch("ariadne_embeddings.load_index", return_value={"model": "nomic-embed-text"}):
                     with patch("integrate_rebuild.build_library", return_value=[{"document_id": "url:test", "retrieval_metadata": {}}]):
                         with patch("ariadne_mcp.chunk_records", return_value=[]):
-                            with patch("ariadne_embeddings.build_index", side_effect=RuntimeError("index failed")):
+                            with patch("vault_review_index.admitted_review_index", return_value=nullcontext()), \
+                                 patch("ariadne_embeddings.build_index", side_effect=RuntimeError("index failed")):
                                 with self.assertRaises(RuntimeError):
                                     review.publish(root, row, {"summary": ""}, "retain")
             self.assertEqual(library.read_text(encoding="utf-8"), "[]")

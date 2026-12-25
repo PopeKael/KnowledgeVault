@@ -80,7 +80,7 @@ def write_json(path: Path, value: Any) -> None:
 
 
 def load_json(path: Path) -> Any:
-    return json.loads(path.read_text(encoding="utf-8-sig"))
+    return json.loads(path.read_text(encoding="utf-8-sig", errors="replace"))
 
 
 def sha256(path: Path) -> str:
@@ -161,7 +161,9 @@ def file_sources(root: Path, records: list[dict[str, Any]], by_id: dict[str, dic
         old_relative = outcome["relative_path"]
         current_relative = current_source_relative(root, record, prior_moves)
         old = root / current_relative
-        target_folder = "Processed" if outcome["status"] == "accepted" else "Failed"
+        target_folder = ("Processed" if outcome["status"] == "accepted" else
+                         "Failed/Quarantine" if outcome.get("source_assessment", {}).get("kind") in {"empty", "corrupt"}
+                         else "Failed")
         if not old.exists():
             raise RuntimeError(f"Source disappeared during integration: {old_relative}")
         target_root = root / target_folder
@@ -170,7 +172,7 @@ def file_sources(root: Path, records: list[dict[str, Any]], by_id: dict[str, dic
         if old.resolve() == destination.resolve():
             action = "already_in_destination"
         elif destination.exists():
-            destination_hash = content_hash(destination.read_text(encoding="utf-8-sig"))
+            destination_hash = content_hash(destination.read_text(encoding="utf-8-sig", errors="replace"))
             if destination_hash == record["canonical_content_sha256"] and old.parent.name.casefold() == "inbox":
                 archived_duplicate = duplicate_archive_destination(root, old, record["canonical_content_sha256"])
                 archived_duplicate.parent.mkdir(parents=True, exist_ok=True)
@@ -330,7 +332,7 @@ def reconcile_movement_report(root: Path, manifest: dict[str, Any], outcomes: di
         for path in (root / folder).glob("*.md"):
             if path.name.lower() == "readme.md":
                 continue
-            by_hash[content_hash(path.read_text(encoding="utf-8-sig"))].append(path.relative_to(root).as_posix())
+            by_hash[content_hash(path.read_text(encoding="utf-8-sig", errors="replace"))].append(path.relative_to(root).as_posix())
     rows = []
     for record in manifest["records"]:
         paths = by_hash.get(record["canonical_content_sha256"], [])
@@ -412,7 +414,7 @@ def main() -> int:
     for r in manifest["records"]:
         current_relative = current_source_relative(root, r, prior_moves)
         path = root / current_relative
-        if not path.is_file() or content_hash(path.read_text(encoding="utf-8-sig")) != r["canonical_content_sha256"]:
+        if not path.is_file() or content_hash(path.read_text(encoding="utf-8-sig", errors="replace")) != r["canonical_content_sha256"]:
             raise RuntimeError(f"Source integrity failure before movement: {r['relative_path']}")
     stamp = now_stamp()
     rollback = root / "Archive/IntegrationRollback" / stamp
