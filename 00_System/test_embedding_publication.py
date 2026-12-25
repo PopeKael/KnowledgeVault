@@ -34,7 +34,7 @@ class EmbeddingPublicationTests(unittest.TestCase):
             root = Path(temp)
             old = self.chunk("old", "Previously accepted evidence")
             before = self.seed(root, [old])
-            with self.assertRaisesRegex(RuntimeError, "not published.*previous index unchanged"):
+            with self.assertRaisesRegex(RuntimeError, "not published.*previous index unchanged.*simulated local embedding failure"):
                 embeddings.build_index(root, [old, self.chunk("new", "New evidence")], embed=self.failure)
             self.assertEqual(embeddings.index_path(root).read_bytes(), before)
 

@@ -242,6 +242,8 @@ def build_index(root: Path, chunks: list[dict[str, Any]], rebuild: bool = False,
                                             allow_calibration=allow_calibration)
             else:
                 vectors = [custom_embed(chunk["heading"] + "\n\n" + chunk["content"], model) for _, chunk in batch]
+            if len(vectors) != len(batch):
+                raise RuntimeError("Embedding response count does not match the batch.")
             for (key, chunk), vector in zip(batch, vectors):
                 next_index["entries"][key] = {**chunk, "key": key, "model": model, "embedding_version": INDEX_VERSION,
                                                 "embedding": vector, "indexed_at": time.time()}
@@ -267,8 +269,11 @@ def build_index(root: Path, chunks: list[dict[str, Any]], rebuild: bool = False,
     if boundary:
         boundary()
     if not rebuild and (stats["failed"] or set(next_index["entries"]) != wanted):
+        reasons = list(dict.fromkeys(item.get("error", "Unknown embedding error")
+                                     for item in next_index["failures"].values()))
+        reason = (" First error: " + reasons[0]) if reasons else ""
         raise RuntimeError(
-            f"Incremental embedding update not published: {stats['failed']} chunk(s) failed or replacement is incomplete; previous index unchanged."
+            f"Incremental embedding update not published: {stats['failed']} chunk(s) failed or replacement is incomplete; previous index unchanged.{reason}"
         )
     if not next_index["dimensions"] and next_index["entries"]:
         next_index["dimensions"] = len(next(iter(next_index["entries"].values())).get("embedding", []))
